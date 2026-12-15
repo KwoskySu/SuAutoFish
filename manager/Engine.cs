@@ -1,0 +1,367 @@
+﻿using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Net;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+namespace SuAutoFish {
+  internal sealed class Part {
+    public readonly string Name,Clean,Installed;
+    readonly string[] earlier;
+    public bool Allowed(string hash) {
+      return hash==Clean||hash==Installed||(hash!=""&&earlier.Contains(hash));
+    }
+    public Part(string name,string clean,string installed,params string[] old) {
+      Name=name;Clean=clean;Installed=installed;earlier=old;
+    }
+  }
+  internal enum Mode { NotFound, Unsupported, Clean, Upgrade, Installed, Repair }
+  internal sealed class Report {
+    public Mode State;
+    public string Root, Detail;
+    public int Different;
+    public bool Paused;
+    public bool CanOverwrite { get {return CanInstall||CanRemove||State==Mode.Repair;} }
+    public bool CanInstall { get { return State==Mode.Clean || State==Mode.Upgrade; } }
+    public bool CanRemove { get { return State==Mode.Installed || State==Mode.Upgrade; } }
+    public Report(Mode mode, string path, string detail, int n=0) {
+      State=mode; Root=path; Detail=detail; Different=n;
+    }
+  }
+  internal static class Engine {
+    public const string Exe="MaaPetit.exe", Config="config/mxu-MaaPetit.json";
+    internal static readonly Encoding Utf8=new UTF8Encoding(false,true);
+    public static readonly string Local=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SuAutoFish");
+    internal static string Digest(Stream f) {
+      using(var h=SHA256.Create()) return BitConverter.ToString(h.ComputeHash(f)).Replace("-","");
+    }
+    internal static string Digest(byte[] data) {
+      using(var f=new MemoryStream(data,false))return Digest(f);
+    }
+    internal static string Hash(string path) {
+      if(!File.Exists(path))return "";
+      using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,131072,FileOptions.SequentialScan))return Digest(file);
+    }
+    static bool Reparse(string p) {
+      try {return (File.GetAttributes(p)&FileAttributes.ReparsePoint)!=0;}
+      catch(FileNotFoundException){return false;}
+      catch(DirectoryNotFoundException){return false;}
+    }
+    public static string RootOf(string path){return InstallPath.DirectoryOf(path);}
+    public static string FileAt(string root,string name){return InstallPath.FileIn(root,name);}
+    public static Dictionary<string,object> Parse(string content) {
+      var json=new JavaScriptSerializer {MaxJsonLength=32*1024*1024,RecursionLimit=128};
+      return json.Deserialize<Dictionary<string,object>>(content);
+    }
+    static bool Val(Dictionary<string,object> obj,string k,string expect) {
+      object v;
+      return obj!=null&&obj.TryGetValue(k,out v)&&String.Equals(v as string,expect,StringComparison.Ordinal);
+    }
+    internal static Profile ProfileFor(string root){
+      var desc=Parse(File.ReadAllText(FileAt(root,"interface.json"),Utf8));
+      var match=Catalog.Profiles.FirstOrDefault(p=>Val(desc,"version",p.Host));
+      if(match==null||!Val(desc,"name","MaaPetit")||
+          FileVersionInfo.GetVersionInfo(FileAt(root,Exe)).ProductVersion!=match.Client)
+        throw new IOException("版本不匹配。支持 MaaPetit 0.2.6-beta.6 和 beta.7 Windows x64。");
+      return match;
+    }
+    const string PauseName="plugins/SuAutoFish/auto-update.paused";
+    static readonly byte[] PauseBytes=Utf8.GetBytes("SuAutoFish.pause/1\n");
+    static bool PauseState(string root) {
+      string hash=Hash(FileAt(root,PauseName));
+      if(hash=="")return false;
+      if(hash!=Digest(PauseBytes))throw new IOException("更新选项文件已被外部修改，保留现状。");
+      return true;
+    }
+    public static Report Inspect(string root) {
+      try {
+        root=RootOf(root);
+        string exe=FileAt(root,Exe),spec=FileAt(root,"interface.json");
+        if(!File.Exists(exe)||!File.Exists(spec))return new Report(Mode.NotFound,root,"请选择含 MaaPetit.exe 和 interface.json 的完整目录。");
+        var profile=ProfileFor(root);
+        bool paused=PauseState(root);
+        bool clean=!paused,installed=true;
+        int changes=0;
+        string conflict=null;
+        int faults=0;
+        foreach(var f in profile.Parts) {
+          string p=FileAt(root,f.Name),hash=Hash(p);
+          if(!f.Allowed(hash)) {
+            if(f.Name==Exe)return new Report(Mode.Unsupported,root,"桌面程序与适配版本不符，请使用匹配版本的官方完整包。");
+            if(hash!="" && new FileInfo(p).Length>16*1024*1024) return new Report(Mode.Unsupported,root,"组件大小异常，请保留此目录并使用官方完整包。");
+            if(!Directory.Exists(Path.GetDirectoryName(p))&&!f.Name.StartsWith("plugins/"))return new Report(Mode.Unsupported,root,"缺少组件目录，请重新解压完整客户端。");
+            if(conflict==null)conflict=Path.GetFileName(p)+(hash==""?" 缺失":" 内容不同");
+            faults++;
+          }
+          clean&=hash==f.Clean; installed&=hash==f.Installed;
+          if(hash!=f.Installed)changes++;
+        }
+        foreach(var dep in profile.Checks)if(Hash(FileAt(root,dep[0]))!=dep[1])
+          return new Report(Mode.Unsupported,root,"运行库不匹配，已保护 "+Path.GetFileName(dep[0])+"。");
+        if(faults>0)return new Report(Mode.Repair,root,conflict+(faults>1?" 等 "+faults+" 项":"")+"，可备份后覆盖安装。",changes){Paused=paused};
+        if(installed)return new Report(Mode.Installed,root,paused?"插件已安装，MaaPetit 自动更新已暂停。":"插件已安装，打开 MaaPetit 即可从「自动流」下方进入。"){Paused=paused};
+        return clean?new Report(Mode.Clean,root,"已找到 MaaPetit "+profile.Host+"，可以安装。",changes):
+          new Report(Mode.Upgrade,root,"检测到旧版或未完整安装的塘线组件，可以更新或还原。",changes){Paused=paused};
+      } catch(PathTooLongException){return new Report(Mode.Unsupported,root,"此目录路径过长，请缩短上级文件夹名称。");}
+      catch(UnauthorizedAccessException){return new Report(Mode.Unsupported,root,"无法读取程序目录，请检查文件权限。");}
+      catch(IOException ex){return new Report(Mode.Unsupported,root,ex.Message);}
+      catch(Exception){return new Report(Mode.Unsupported,root,"无法解析 MaaPetit 版本信息，请检查程序是否完整。");}
+    }
+    public static string Locate() {
+      var candidates=new List<string>();
+      try{var last=Path.Combine(Local,"last-path.txt");if(File.Exists(last))candidates.Add(File.ReadAllText(last));}catch{}
+      candidates.Add(AppDomain.CurrentDomain.BaseDirectory);
+      foreach(var p in Process.GetProcessesByName("MaaPetit")){
+        try{candidates.Add(Path.GetDirectoryName(Host.Image(p)));}catch{}finally{p.Dispose();}
+      }
+      foreach(var d in DriveInfo.GetDrives().Where(d=>d.DriveType==DriveType.Fixed)){
+        candidates.Add(Path.Combine(d.Name,"XBGDMAA"));candidates.Add(Path.Combine(d.Name,"MaaPetit"));
+      }
+      foreach(var p in candidates){
+        try{if(!String.IsNullOrWhiteSpace(p)&&File.Exists(Path.Combine(p,Exe))&&File.Exists(Path.Combine(p,"interface.json")))return RootOf(p);}catch{}
+      }
+      return "";
+    }
+    public static void Remember(string root) {
+      try{Directory.CreateDirectory(Local);File.WriteAllText(Path.Combine(Local,"last-path.txt"),root,Utf8);}catch{}
+    }
+    public static Stream Resource(string name) {
+      var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
+      if(stream==null)throw new InvalidDataException("内置资源不完整。");
+      return stream;
+    }
+    static void Idle(string root) {
+      if(Host.Matching(root).Count>0)throw new InvalidOperationException("MaaPetit 正在运行。请正常退出后重试。");
+    }
+    public static void StartClient(string root,bool dedicated) {
+      Idle(root);
+      var result=Inspect(root);
+      if(result.State!=Mode.Installed && result.State!=Mode.Clean)throw new InvalidOperationException(result.Detail);
+      var exe=FileAt(result.Root,Exe);
+      var info=new ProcessStartInfo(exe,dedicated && result.State==Mode.Installed?"--suautofish":""){
+        WorkingDirectory=result.Root,UseShellExecute=true,WindowStyle=ProcessWindowStyle.Normal
+      };
+      using(var p=Process.Start(info)){}
+    }
+    // Never serialize the user's entire configuration: touch only the enum in
+    // this exact option. All other bytes, including unknown extensions, survive.
+    static readonly Regex Strategy=new Regex(
+      @"(?<!\\)""InlandLakeFishing_CastStrategy""\s*:\s*\{[^{}]*?""caseName""\s*:\s*""(?<value>pond_flick_plus|flick_cast)""(?=[^{}]*\})",
+      RegexOptions.CultureInvariant,TimeSpan.FromSeconds(2));
+    static string HintPath(string root) {
+      return Path.Combine(Local,"selection-"+Digest(Utf8.GetBytes(root.ToUpperInvariant())).Substring(0,24)+".txt");
+    }
+    static string SnapshotOption(string root,string input,bool install,out string hint) {
+      hint=null;
+      var all=Strategy.Matches(input);
+      var list=new HashSet<int>();
+      if(install){
+        string note=HintPath(root);
+        if(!File.Exists(note))return input;
+        string[] parts;
+        try{parts=File.ReadAllLines(note,Utf8);}catch{return input;}
+        if(parts.Length!=2||parts[0]!=Digest(Utf8.GetBytes(input)))return input;
+        foreach(var item in parts[1].Split(',')){
+          int i;
+          if(!Int32.TryParse(item,out i)||i<0||i>=all.Count||all[i].Groups["value"].Value!="flick_cast")return input;
+          list.Add(i);
+        }
+      }else{
+        for(int i=0;i<all.Count;i++)if(all[i].Groups["value"].Value=="pond_flick_plus")list.Add(i);
+      }
+      if(list.Count==0)return input;
+      var text=new StringBuilder(input);
+      foreach(int index in list.OrderByDescending(v=>v)){
+        var g=all[index].Groups["value"];
+        text.Remove(g.Index,g.Length);text.Insert(g.Index,install?"pond_flick_plus":"flick_cast");
+      }
+      string changed=text.ToString();
+      if(!install)hint=Digest(Utf8.GetBytes(changed))+"\n"+String.Join(",",list.OrderBy(n=>n));
+      return changed;
+    }
+    static void ValidateConfig(string raw){
+      try{
+        var config=Parse(raw.TrimStart('\uFEFF'));
+        if(config==null || !config.ContainsKey("instances"))throw new FormatException();
+      }catch{throw new IOException("自动流配置无法安全读取，已取消，原文件保持不变。");}
+    }
+    sealed class Change {
+      public string Path,Before,After,Backup,Temp,Member;
+      public byte[] Content;
+      public bool Done;
+    }
+    static void EnsureParent(string root,string file,List<string> made){
+      var d=new DirectoryInfo(Path.GetDirectoryName(file));
+      var stack=new Stack<string>();
+      while(d!=null&&!d.Exists){
+        if(!d.FullName.StartsWith(root+"\\",StringComparison.OrdinalIgnoreCase))throw new IOException("不安全的写入路径。");
+        stack.Push(d.FullName);d=d.Parent;
+      }
+      foreach(var dir in stack){Directory.CreateDirectory(dir);made.Add(dir);}
+    }
+    static void PurgeEmpty(string dir){
+      try{if(Directory.Exists(dir)&&!Reparse(dir)&&!Directory.EnumerateFileSystemEntries(dir).Any())Directory.Delete(dir,false);}catch{}
+    }
+    static void CleanupFile(string file,string expected){
+      if(file==null||String.IsNullOrEmpty(expected))return;
+      try{if(!Reparse(file)&&File.Exists(file)&&Hash(file)==expected)File.Delete(file);}catch{}
+    }
+
+    public static string ValidateInputs(string root,bool overwrite=false) {
+      using(var data=Resource("payload.zip")){
+        if(Digest(data)!=Catalog.PackageHash)throw new IOException("内置资源损坏。操作未执行。");
+      }
+      var cfg=FileAt(root,Config);
+      if(File.Exists(cfg))ValidateConfig(File.ReadAllText(cfg,Utf8));
+      var profile=ProfileFor(root);
+      var hashes=profile.Parts.Select(x=>Hash(FileAt(root,x.Name))).ToArray();
+      for(int i=0;i<hashes.Length;i++)if((!overwrite||profile.Parts[i].Name==Exe)&&!profile.Parts[i].Allowed(hashes[i]))throw new IOException("客户端已变化。");
+      foreach(var dep in profile.Checks)if(Hash(FileAt(root,dep[0]))!=dep[1])throw new IOException("组件已变化，请重新检测。");
+      return PauseState(root).ToString()+":"+Hash(FileAt(root,"interface.json"))+":"+Hash(cfg)+":"+String.Join(":",hashes);
+    }
+    public static Report Apply(string requested,bool install,Action<int,string> setProgress,string approved=null,bool? pause=null) {
+      string root=RootOf(requested);
+      var mutexId="Local\\SuAutoFish-"+Digest(Utf8.GetBytes(root.ToUpperInvariant())).Substring(0,24);
+      using(var mutex=new Mutex(false,mutexId)){
+        try{if(!mutex.WaitOne(0))throw new IOException("另一份管理器正在更新，请等待完成。");}catch(AbandonedMutexException){}
+        try{return ApplyInner(root,install,setProgress,approved,pause);}finally{mutex.ReleaseMutex();}
+      }
+    }
+    static Report ApplyInner(string root,bool install,Action<int,string> progress,string approved,bool? pause) {
+      bool overwrite=install&&approved!=null;
+      progress(4,"校验版本和文件…");
+      Report report=Inspect(root);
+      if(report.State==Mode.Unsupported||report.State==Mode.NotFound)throw new IOException(report.Detail);
+      if(report.State==Mode.Repair&&!overwrite)throw new IOException(report.Detail);
+      bool wanted=install&&(pause??report.Paused);
+      bool policyOnly=install&&!overwrite&&report.State==Mode.Installed;
+      if((policyOnly&&wanted==report.Paused)||(!install&&report.State==Mode.Clean))return report;
+      if(overwrite&&ValidateInputs(root,true)!=approved)throw new IOException("等待期间文件发生变化，请重新确认覆盖。");
+      Idle(root);
+      var work=new List<Change>();
+      var dirs=new List<string>();
+      string hint=null;
+      var profile=ProfileFor(root);
+      var parts=install?profile.Parts.AsEnumerable():profile.Parts.Reverse();
+      foreach(var part in parts) {
+        var path=FileAt(root,part.Name);
+        string before=Hash(path),after=install?part.Installed:part.Clean;
+        if((!overwrite||part.Name==Exe)&&!part.Allowed(before))throw new IOException("程序文件已变化，请重新检测。");
+        if(before!=after||overwrite&&part.Clean!=part.Installed)work.Add(new Change{Path=path,Before=before,After=after,Member=(install?"current/":"original/")+part.Name});
+      }
+      if(wanted!=report.Paused)work.Add(new Change{Path=FileAt(root,PauseName),
+        Before=report.Paused?Digest(PauseBytes):"",After=wanted?Digest(PauseBytes):"",
+        Content=wanted?PauseBytes:null});
+      string cfg=FileAt(root,Config);
+      string cfgDigest=Hash(cfg);
+      if(cfgDigest!=""&&!policyOnly){
+        byte[] raw=File.ReadAllBytes(cfg);
+        if(Digest(raw)!=cfgDigest)throw new IOException("配置正在写入，请稍后重试。");
+        string text=Utf8.GetString(raw);
+        ValidateConfig(text);
+        string changed=SnapshotOption(root,text,install,out hint);
+        if(changed!=text){
+          ValidateConfig(changed);
+          var bytes=Utf8.GetBytes(changed);
+          work.Add(new Change{Path=cfg,Before=cfgDigest,After=Digest(bytes),Content=bytes});
+        }
+      }
+      bool success=false;
+      string backup=null;
+      if(overwrite){
+        Idle(root);
+        var states=work.Where(i=>i.Member!=null).ToDictionary(i=>i.Path.Substring(root.Length+1),i=>i.Before);
+        backup=InstallPath.SaveBackup(root,states,Hash);
+        if(ValidateInputs(root,true)!=approved)throw new IOException("备份期间文件发生变化，请重新确认。");
+      }
+      try {
+        using(var data=Resource("payload.zip")){
+          if(Digest(data)!=Catalog.PackageHash)throw new IOException("插件数据完整性校验失败。");
+          data.Position=0;
+          using(var zip=new ZipArchive(data,ZipArchiveMode.Read,true)){
+            foreach(var item in work){
+              EnsureParent(root,item.Path,dirs);
+              FileAt(root,item.Path.Substring(root.Length+1));
+              string token=InstallPath.Sibling(item.Path);
+              item.Backup=token+".old";
+              item.Temp=token+".new";
+              if(item.After=="")continue;
+              using(var output=new FileStream(item.Temp,FileMode.CreateNew,FileAccess.Write,FileShare.None,131072,FileOptions.SequentialScan)){
+                if(item.Content!=null)output.Write(item.Content,0,item.Content.Length);
+                else{
+                  var member=zip.GetEntry(profile.Prefix+item.Member);
+                  if(member==null||member.Length>120*1024*1024)throw new InvalidDataException("组件已损坏。");
+                  using(var input=member.Open())input.CopyTo(output);
+                }
+                output.Flush(true);
+              }
+              if(Hash(item.Temp)!=item.After)throw new IOException("暂存文件校验失败。");
+            }
+          }
+        }
+        progress(48,"资源校验通过，正在切换组件…");
+        Idle(root);
+        if(cfgDigest!=Hash(cfg))throw new IOException("配置正在变化，已取消本次操作。");
+        int n=0;
+        foreach(var item in work){
+          Idle(root);
+          FileAt(root,item.Path.Substring(root.Length+1));
+          if(item.Before!=Hash(item.Path)||Reparse(item.Temp)||Reparse(item.Backup))throw new IOException("目标文件已变化。");
+          if(item.After=="")File.Move(item.Path,item.Backup);
+          else if(item.Before=="")File.Move(item.Temp,item.Path);
+          else File.Replace(item.Temp,item.Path,item.Backup);
+          item.Done=true;
+          if(Hash(item.Path)!=item.After||Hash(item.Backup)!=item.Before)throw new IOException("组件写入未通过校验。");
+          progress(49+(++n)*40/work.Count,install?"正在安装 SuAutoFish…":"正在还原 MaaPetit…");
+        }
+        var result=Inspect(root);
+        if(result.Paused!=wanted||result.State!=(install?Mode.Installed:Mode.Clean))throw new IOException("应用校验失败。");
+        if(hint!=null){
+          // Keep only a digest and selected choice indexes, not the profile,
+          // credentials, catch history, filenames or UID.
+          try{
+            Directory.CreateDirectory(Local);
+            File.WriteAllText(HintPath(root),hint,Utf8);
+          }catch{}
+        }
+        if(install&&!policyOnly)try{if(File.Exists(HintPath(root))&&!Reparse(HintPath(root)))File.Delete(HintPath(root));}catch{}
+        if(backup!=null)result.Detail="已覆盖，备份保存在 SuAutoFish-backups 目录。";
+        success=true;
+        progress(100,install?"安装完成，已校验全部组件。":"已还原原版，历史渔获保留。");
+        return result;
+      } finally {
+        if(!success){
+          bool rollbackOk=true;
+          foreach(var item in work.AsEnumerable().Reverse().Where(j=>j.Done)){
+            try{
+              if(Hash(item.Path)!=item.After||Hash(item.Backup)!=item.Before){rollbackOk=false;continue;}
+              if(item.Before=="")File.Delete(item.Path);
+              else if(item.After=="")File.Move(item.Backup,item.Path);
+              else File.Replace(item.Backup,item.Path,null);
+              rollbackOk&=Hash(item.Path)==item.Before;
+            }catch{rollbackOk=false;}
+          }
+          if(!rollbackOk)throw new IOException("检测到并发改动。请保留 .old 文件并检查程序目录。");
+        }
+        foreach(var item in work){
+          CleanupFile(item.Temp,item.After);
+          if(success)CleanupFile(item.Backup,item.Before);
+        }
+        if(!success)foreach(var p in dirs.AsEnumerable().Reverse())PurgeEmpty(p);
+        if(success&&!install){
+          PurgeEmpty(Path.Combine(root,@"plugins\SuAutoFish"));
+          PurgeEmpty(Path.Combine(root,"plugins"));
+        }
+      }
+    }
+  }
+}

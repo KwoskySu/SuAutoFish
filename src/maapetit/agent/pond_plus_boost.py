@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from functools import lru_cache
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for_futures
+import time as _perf
 from dataclasses import dataclass, field
 
 import cv2
@@ -12,14 +14,15 @@ import numpy as np
 
 from maapetit.agent import ort_ctypes as ort
 from maapetit.agent.coastal_ai import FishDetectorAI
-from maapetit.agent.coastal_vision import CoastalAdaptiveTracker
+from maapetit.agent.coastal_vision import CoastalAdaptiveTracker, PLAYER_SCREEN_CENTER
 from maapetit.agent.inland_ai import InlandSegmenterAI
 from maapetit.agent.pond_plus_vision import (
     detect_inland_fish_shadows, INLAND_AI_CONF_FISH, INLAND_AI_ESCAPE_CONF_FISH,
+    INLAND_AI_CONF_GOLD, INLAND_WATER_MAX_DIST_PX,
 )
 from maapetit.agent.task_control import task_time
 
-BUILD = "塘线 1.2.2"
+BUILD = "塘线 1.2.3"
 # No component may retain a frame or a detection across captures. Some devices recycle the frame buffer.
 @lru_cache(maxsize=1)
 def _tables():
@@ -80,19 +83,48 @@ def _backend(m):
 
 class PondModels:
     """Own only the two models used here. Do not change an agent-wide singleton or the user's GPU setting."""
-    def __init__(self, log):
+    def __init__(self, log, *, optimized_gpu=False, line_model="v6"):
         self._log=log
         self.seg=None
         self.fish=None
         self.retries=0
+        self._pool=None
+        self.line_model=line_model
+        self.pair_count=0
+        self.pair_seconds=0.
         self._build()
+        if optimized_gpu:
+            devices=[_backend(m) for m in (self.seg,self.fish)]
+            if all(d.startswith("dml:") for d in devices):
+                try:
+                    self._pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="PondFish")
+                    self._log("优化显卡加速已启用 · 同一画面并行识别水面和鱼影。",detail=False)
+                except (RuntimeError, OSError, MemoryError):
+                    self._disable_pair()
+                    self._log("优化显卡加速准备失败，沿用常规识别。",detail=False)
+            else:
+                self._log("优化显卡加速未启用 · 当前模型未同时使用 DirectML，沿用常规识别。",detail=False)
 
     def _build(self):
         # The native per-task DirectML option selects ORT's device. A broken
         # GPU execution can be retried once via the app's CPU OpenCV backend.
         use_ort = self.retries == 0
         try:
-            self.seg = InlandSegmenterAI(prefer_ort=use_ort)
+            if self.line_model == "v4":
+                from maapetit.agent import inland_ai as _inland
+                spec = getattr(_inland, "_INLAND_LINE_MODEL_SPECS", {}).get("v4")
+            else:
+                spec = None
+            if spec is not None:
+                self.seg = InlandSegmenterAI(spec[0],input_w=spec[1],input_h=spec[2],prefer_ort=use_ort)
+                if not self.seg.ready:
+                    self.seg.close()
+                    self._log("白线 v4 模型不可用，改用默认 v6。", detail=False)
+                    self.line_model="v6"
+                    self.seg=InlandSegmenterAI(prefer_ort=use_ort)
+            else:
+                self.line_model="v6"
+                self.seg = InlandSegmenterAI(prefer_ort=use_ort)
             self.fish = FishDetectorAI(prefer_ort=use_ort)
             if not self.fish.ready or not self.seg.ready:
                 raise RuntimeError("pond detector unavailable")
@@ -101,7 +133,17 @@ class PondModels:
             raise
         self.backend = f"分割 {_backend(self.seg)} / 鱼影 {_backend(self.fish)}"
 
+    @property
+    def parallel(self):
+        return self._pool is not None
+
+    def _disable_pair(self):
+        pool,self._pool=self._pool,None
+        if pool is not None:
+            pool.shutdown(wait=True,cancel_futures=True)
+
     def close(self):
+        self._disable_pair()
         for model in (self.seg,self.fish):
             if model is not None:
                 model.close()
@@ -141,14 +183,56 @@ class PondModels:
             conf_fish=.16,conf_gold=.26,mask_route_line=False,
         )
 
-    def shadows(self,img,wm=None,*,for_escape=False,mask_supplied=False,scout=False):
+    @staticmethod
+    def filter_first_pass(raw,hud,water):
+        hits=[hit for hit in raw if not hud[_inside(hud,hit)]]
+        return near_water(hits,water,INLAND_WATER_MAX_DIST_PX if water is not None else None)
+
+    def scan(self,img,*,refine=True,scout=False,for_escape=False,min_water=2000):
+        """Own two different DML sessions. Finish both before touching any input, capture or fallback.
+        Only the original BGR pass can overlap the segmentation. Lighting normalization,
+        HUD, route, water, rarity and target selection always use this frame's actual results.
+        """
+        raw=None
+        if self.parallel:
+            started=_perf.perf_counter()
+            threshold=INLAND_AI_ESCAPE_CONF_FISH if for_escape else (.235 if scout else INLAND_AI_CONF_FISH)
+            try:
+                future=self._pool.submit(self.fish.detect,img,conf_fish=threshold,
+                    conf_gold=INLAND_AI_CONF_GOLD,min_y=65,max_y=int(img.shape[0]),
+                    player_xy=PLAYER_SCREEN_CENTER)
+                try:
+                    seg=self.seg.segment(img,refine_white_line_cv=refine)
+                finally:
+                    # No capture or model teardown may race a previous frame's GPU work.
+                    wait_for_futures((future,))
+                raw=future.result()
+            except (ort.OrtCtypesError, RuntimeError, OSError, ValueError, MemoryError, cv2.error) as err:
+                self._disable_pair()
+                self._log(f"优化显卡加速已回退（{type(err).__name__}），本帧重新串行识别。",detail=False)
+                # Existing per-model DML -> CPU fallback remains in effect on a second failure.
+                return self.scan(img,refine=refine,scout=scout,for_escape=for_escape,min_water=min_water)
+        else:
+            seg=self.segment(img,refine_white_line_cv=refine)
+        water=seg.water_mask if seg is not None and seg.water_px>=min_water else None
+        if scout and water is None:
+            raw=None  # ordinary detector threshold and NMS when there is no trustworthy water
+        hits=self.shadows(img,water,for_escape=for_escape,mask_supplied=True,scout=scout,first_pass=raw)
+        if self.parallel:
+            self.pair_count+=1
+            self.pair_seconds+=_perf.perf_counter()-started
+        return seg,hits
+
+    def shadows(self,img,wm=None,*,for_escape=False,mask_supplied=False,scout=False,first_pass=None):
         if wm is None and not mask_supplied:
+            if self.parallel:
+                return self.scan(img,refine=False,scout=scout,for_escape=for_escape,min_water=2500)[1]
             seg=self.segment(img,refine_white_line_cv=False)
             wm=seg.water_mask if seg is not None and seg.water_px>=2500 else None
         return detect_inland_fish_shadows(
             img, water_mask=wm, use_inland_seg=False, pond_model=self,
             conf_fish=INLAND_AI_ESCAPE_CONF_FISH if for_escape else (.235 if scout and wm is not None else INLAND_AI_CONF_FISH),
-            mask_route_line=not for_escape,
+            mask_route_line=not for_escape,first_pass=first_pass,
         )
 
     @staticmethod
@@ -214,6 +298,54 @@ def cancel_delay(reason,base,streak):
     if streak>=2:
         return base
     return min(base,1.10 if reason in ("out_of_range","on_target_miss") else .90)
+
+@dataclass
+class PondRecast:
+    """One target, no inputs. Stop tracking after 1.6 s of forward travel or 4 s total."""
+    target: object
+    start_walk: float
+    started_at: float
+    def __post_init__(self):
+        self.start_distance=self.target.dist_to_player
+    def expired(self,walk,now):
+        return walk-self.start_walk>=1.6 or now-self.started_at>=4.
+    def observe(self,fishes,walk):
+        from maapetit.agent.coastal_vision import match_fish_shadow
+        candidate=match_fish_shadow(fishes,(self.target.cx,self.target.cy),max_distance=145.,is_gold=self.target.is_gold)
+        if candidate is None:
+            return None
+        self.target=candidate
+        return candidate if walk-self.start_walk>=.10 and self.start_distance-candidate.dist_to_player>=15. else None
+
+def start_range_retry(target,walk,now):
+    from maapetit.agent import coastal_vision
+    return getattr(coastal_vision,"RouteRecast",PondRecast)(target,walk,now)
+
+def rejoin_candidates(retry,visible,walk,now,water,quality,ready_fn):
+    """Follow beta.7's recast window. Prefer a near, open target over waiting on a lost one.
+    Returned candidates still need a new stopped-frame check and a fresh release check.
+    """
+    if retry.expired(walk,now):
+        return [],"expired"
+    closer=retry.observe(visible,walk)
+    if closer is not None:
+        return [closer],"original"
+    if (now-retry.started_at<.5 or walk-retry.start_walk<.16 or water is None
+            or retry.target.is_gold or quality=="gold_only"):
+        return [],"tracking"
+    alternatives=[]
+    for fish in visible:
+        if (fish.dist_to_player>285 or math.hypot(fish.cx-retry.target.cx,fish.cy-retry.target.cy)<=145.
+                or not ready_fn(fish,water_mask=water)):
+            continue
+        y,x=_inside(water,fish)
+        if y<7 or x<7 or y+7>=water.shape[0] or x+7>=water.shape[1]:
+            continue
+        if np.count_nonzero(water[y-6:y+7,x-6:x+7])>=152:
+            alternatives.append(fish)
+    if alternatives:
+        return ready_rank(alternatives,quality),"switch"
+    return [],"tracking"
 
 class PondTracker(CoastalAdaptiveTracker):
     """A blocked target may clip both axes. Never carry that calibration into the next school."""
@@ -881,7 +1013,7 @@ def turn_at_end(runtime,adapter,*,plan_fn,camera_move_fn):
 from collections import Counter as _Counter
 import zlib as _zlib
 from maapetit.agent import fishing_vision as _fishing
-from maapetit.agent.pond_plus_vision import detect_inland_bobber
+from maapetit.agent.pond_plus_vision import detect_inland_bobber, detect_inland_bobber_ripple
 
 
 def _fingerprint(frame):
@@ -1030,6 +1162,8 @@ class CastWatch:
         self.reason=''
         self.bite_at=None
         self.protect_rare=False
+        self.ripple_seen=False
+        self.next_ripple_at=1.0
         self.anchor_at=None
         self.last_probe=None
         self.frames=0
@@ -1105,11 +1239,35 @@ class CastWatch:
             return False
         return cv2.countNonZero(water[y-34:y+35,x-34:x+35])>=3650
 
+    def _ripple(self,frame,water,elapsed,*,early=False):
+        # No inferred reticle position can authorize a ripple. Accept a measured float
+        # within 90 px of the cast or an already confirmed stationary float.
+        pos=self.anchor
+        if pos is None:
+            sample=detect_inland_bobber(frame,water,expected_xy=self.drop) if early else self.pending
+            if sample is not None and self.drop is not None and math.dist(sample,self.drop)<=90.:
+                pos=sample
+        if pos is None or not detect_inland_bobber_ripple(frame,water,pos):
+            return False
+        self.ripple_seen=True
+        self._clear_away()
+        self.blank_count=0
+        self.note("ripple",f"浮漂周围出现水纹（{elapsed:.1f} 秒），保留本竿，继续等咬钩。")
+        return True
+
     def __call__(self, frame, now, start):
         if frame is None or (self.runtime is not None and self.runtime.stopped):
             return False
         elapsed=now-start
-        if elapsed<1.30 or now<self.fresh_after:
+        if now<self.fresh_after or elapsed<1.0:
+            return False
+        # Keep the immediate splash out of the observation window, as in beta.7.
+        if elapsed<1.30:
+            if not self.ripple_seen and self.segment is not None and elapsed>=self.next_ripple_at:
+                self.next_ripple_at=elapsed+.25
+                early=self.segment(frame)
+                if early is not None and early.water_px>=2000:
+                    self._ripple(frame,early.water_mask,elapsed,early=True)
             return False
         if self.vision is not None and now-self.last_idle_check>=.105:
             self.last_idle_check=now
@@ -1123,7 +1281,7 @@ class CastWatch:
                     self.reason='idle'
                     return True
                 return False
-        if self.idle_count:
+        if self.idle_count or self.ripple_seen:
             return False
         # Fresh samples, with shorter spacing when the target is moving away.
         # Quiet, locked casts only need periodic fish tracking. The native bite
@@ -1144,18 +1302,29 @@ class CastWatch:
         self.frozen_since=None
         self.frames+=1
         water=None
-        sg=self.segment(frame) if self.segment is not None else None
+        pair_owner=getattr(self.detect,"__self__",None)
+        paired_hits=None
+        if (isinstance(pair_owner,PondModels) and pair_owner.parallel and self.segment is not None
+                and self.with_water is not None and (self.anchor is not None or self.drop is not None)):
+            sg,paired_hits=pair_owner.scan(frame,refine=False,for_escape=True)
+            if sg is None or sg.water_px<2000:
+                paired_hits=None
+        else:
+            sg=self.segment(frame) if self.segment is not None else None
         if sg is not None and sg.water_px>=2000:
             water=sg.water_mask
             if self.anchor is None:
                 self._bobber(frame, water)
+            if self._ripple(frame,water,elapsed):
+                return False
         ref=self.anchor if self.anchor is not None else self.drop
         if ref is None:
             self._clear_away()
             if elapsed>=3.2:
                 self.note("no_float","未定位到浮标，继续复核咬钩图标。",detail=False)
             return False
-        hits=(self.with_water(frame,water) if self.with_water is not None and water is not None
+        hits=(paired_hits if paired_hits is not None else
+              self.with_water(frame,water) if self.with_water is not None and water is not None
               else self.detect(frame))
         if self.runtime is not None and self.runtime.stopped:
             return False

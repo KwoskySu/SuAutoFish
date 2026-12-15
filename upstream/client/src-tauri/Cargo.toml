@@ -1,0 +1,66 @@
+[workspace]
+members = [".", "crates/maapetit-core", "crates/maapetit-daemon"]
+resolver = "2"
+
+[workspace.package]
+version = "2.7.1-maapetit.28"
+
+[package]
+name = "mxu"
+version.workspace = true
+description = "MaaPetit desktop client for Petit Planet automation, based on MXU"
+authors = ["MaaPetit contributors"]
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "mxu_lib"
+# Desktop Windows only links the binary against mxu_lib; skip unused mobile staticlib/cdylib outputs.
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = ["codegen"] }
+
+[dependencies]
+maapetit-core = { path = "crates/maapetit-core" }
+tauri = { version = "2", features = ["image-png", "image-ico", "tray-icon"] }
+tauri-plugin-opener = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-dialog = "2"
+# 禁用默认的 cookies 特性，避免插件初始化时在 %LOCALAPPDATA%\org.maapetit.desktop\.cookies
+# 执行磁盘读写而在受限环境（如 Win11 26H2 管理员保护/目录权限异常）下触发 os error 5 启动崩溃；
+# 客户端前端仅用该插件请求无状态的更新与远端资源接口，不依赖持久化 Cookie。
+tauri-plugin-http = { version = "2", default-features = false, features = [
+    "rustls-tls",
+    "http2",
+    "charset",
+    "macos-system-configuration",
+] }
+tauri-plugin-log = "2"
+tauri-plugin-process = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
+base64 = "0.22"
+tokio = { version = "1", features = ["time"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+# 保留行号级调试信息供崩溃回溯，避免完整 DWARF/PDB 符号显著拖慢发布编译与链接
+debug = "line-tables-only"
+
+[target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.12", features = ["blocking"] }
+winsafe = { version = "0.0.28", features = [
+    "advapi",
+    "kernel",
+    "shell",
+    "gui",
+    "gdi",
+    "user"
+] }

@@ -1,35 +1,41 @@
-# SuAutoFish
+# SuAutoFish 0.1.3
 
-SuAutoFish 0.1.2 的鱼塘钓鱼策略核心，基于 [MaaPetit v0.2.6-beta.6](https://github.com/architect9331/MaaPetit/tree/065f35c6f3b6cb6c84cffa65d2f37b6a9ce92cec) 二次修改，非官方项目。
+基于 [MaaPetit](https://github.com/architect9331/MaaPetit) 鱼塘钓鱼的非官方二次修改版。支持 Windows x64，已适配 MaaPetit **0.2.6-beta.6** 与 **0.2.6-beta.7**。需要先安装相应版本的完整客户端，并保留原有运行库、识别模型及资源。
 
-[下载 Windows x64 纯策略安装包](https://github.com/KwoskySu/SuAutoFish/releases/tag/v0.1.2) · [MaaPetit 原项目](https://github.com/architect9331/MaaPetit)
+| 下载 | 适合的使用方式 |
+|---|---|
+| [完整安装器](https://xbgdf.kwoskysudec.org/fishing/downloads/SuAutoFish-0.1.3.exe) | 也可在[官网](https://xbgdf.kwoskysudec.org/)右上角点击「MAA策略优化安装器」。安装后从「自动流」下方打开 SuAutoFish。 |
+| [纯策略工具](https://github.com/KwoskySu/SuAutoFish/releases/tag/v0.1.3) | 保留原版桌面，运行工具选择策略版本。随后使用「鱼塘自动钓鱼 → 抛竿策略 → 甩狙」。 |
+| [完整对应源码](https://github.com/KwoskySu/SuAutoFish/tree/v0.1.3) | 包含两版桌面适配、鱼塘策略、资源、两个安装器及构建脚本。 |
 
-安装包适用于完整的 MaaPetit 0.2.6-beta.6。运行安装工具后选择安装，指定 MaaPetit 目录。请先保存进度。若客户端还在运行，只有手动输入 `STOP` 确认，工具才会强制停止该目录下的 MaaPetit。再次运行同一工具可卸载。
+## 开始使用
 
-安装后在「鱼塘自动钓鱼」的抛竿策略中选择「甩狙」。其他抛竿策略保持原有行为。Release 中的 ZIP 同时提供安装工具源码和构建脚本。
+1. 保存任务进度。请先确认版本，再选择含 `MaaPetit.exe` 的实际安装目录，或将主程序拖入管理器。已有完整界面版可点「一键更新」。从纯策略版切换到界面版，建议先用原工具卸载。
+2. 完整版的策略版本在 **SuAutoFish 页面右上角**。选 `0.1.3` 或 `0.1.2`，随当前自动流保存，下次启动任务时生效。运行期间无法切换。
+3. 在 `0.1.3` 的「策略设置 → 钓鱼参数」开启「优化显卡加速」会同步打开显卡加速。分割与鱼影模型在两个独立的 DirectML 会话中处理同一帧。后处理仍会检查水域、遮挡、光照和目标质量。两个模型未同时启用显卡时沿用常规识别，异常时先重试串行路径，再按需回退到 CPU。
+4. 沿线巡塘需要清晰、连续且可以通行的白线。确认目标、岸边和浮漂后再判断是否补抛。切换到 `0.1.2` 可保留此前的巡塘和抛竿行为。新版在 beta.7 复用官方的本地甩狙校准与白线模型选择。
+5. 任务日志可查看实际推理后端、耗时和取消原因。完整界面版另提供渔获统计、独立置顶遮罩、简报和自定义停止键。默认 F11，仅在对应任务执行时额外注册。遮罩只负责显示。
 
-## 源码接入
+## 安装与恢复
 
-本仓库只提供 Agent 侧 Python 模块。需要上游的 Python 3.12 环境、MaaFramework、图像识别模型和资源。使用安装包后无需再手动接入。
+- 安装、更新、覆盖或卸载需要修改所选目录的文件。完整安装器会替换桌面程序及对应任务文件。请先备份重要数据。不要把更新增量包或源码包当作完整运行环境。
+- 默认安装保护未知修改。**覆盖安装** 会替换列明的文件，可能影响其他插件。只有确认后才会备份至 `SuAutoFish-backups` 并继续。备份中的 `SHA256SUMS.txt` 列出相对路径与校验值，文件以 `.bak` 结尾。卸载回到匹配的官方版本。手工修改的第三方内容需要从该备份自行核对恢复。
+- 发现所选目录的 MaaPetit 正在运行时，停止进程需要单独同意。强制停止会中断正在执行的任务，未保存的进度可能丢失。取消会中止操作。安装器不会主动停止游戏。
+- **暂停 MaaPetit 自动更新** 仅由完整安装器提供，默认不勾选。暂停可能错过安全补丁、故障修复和新版本适配。请定期手动检查。要恢复，请取消勾选后点「应用设置」或卸载插件。此选项只影响当前目录的定制客户端，不更改系统更新、网络规则或其他目录。
+- 如需升级 MaaPetit，请先用管理器卸载插件，升级后确认新版本在支持范围内再重新安装。请勿绕过未支持版本的校验。
+- 安装器未进行 Windows 代码签名。请从上方渠道下载并对照[校验值](https://github.com/KwoskySu/SuAutoFish/releases/download/v0.1.3/SHA256SUMS.txt)。自动钓鱼涉及画面识别和模拟输入，使用者需遵守游戏规则并自行评估风险。实际效率取决于鱼塘、刷新、设备负载和操作环境，本项目不承诺固定每小时钓获量。
 
-1. 在对应版本的 MaaPetit 源码目录中合入本仓库的 `src/maapetit/agent/`。保留上游模块。
-2. 在 `src/maapetit/agent/main.py` 注册原有鱼塘动作的位置，额外加入 `import maapetit.agent.action.pond_flick_plus`。
-3. 对上游 `MaaPetit_InlandLakeFishing` 节点合并下列覆盖参数。保留原有钓鱼参数，沿用上游构建流程。
+## 源码与构建
 
-```json
-{
-  "MaaPetit_InlandLakeFishing": {
-    "custom_action": "maapetit.pond_flick_plus",
-    "custom_action_param": {
-      "cast_strategy": "flick_cast",
-      "pond_boost": true
-    }
-  }
-}
-```
+[构建说明](BUILDING.md) · [许可与来源](NOTICE.md) · [纯策略版用法](strategy-only/USAGE.txt)
 
-沿线巡塘需要可识别的白线。成功进入巡塘且确认账号后，策略使用 MaaPetit 原有的 `inland_lake` 场次记录渔获。运行效果受场景、鱼种和设备性能影响。请遵守游戏规则。
+| 目录 | 内容 |
+|---|---|
+| `upstream/client`、`upstream7/client` | 两套对应上游版本的完整 React、Tauri、Rust 客户端及所需编译资源 |
+| `extension`、`extension7` | 随各自宿主安装的 Python 动作、注册、任务、预设与本地化 |
+| `src/maapetit/agent` | 当前 0.1.3 鱼塘策略的独立源码入口 |
+| `manager` | 完整版 WPF 安装器、路径处理、备份与还原、显式停止确认和打包器 |
+| `strategy-only` | 纯策略控制台工具及其编译所需的源码、两个版本的原始接入脚本 |
+| `tests` | 模拟输入、选项分流和正式包的离线校验 |
 
-## 许可
-
-采用 [AGPL-3.0-only](LICENSE)。鱼塘动作与识别模块沿用 MaaPetit 上游代码，修改涵盖白线寻路、斜向移动、抛竿复核和场次统计。原作者及第三方声明见 [上游项目](https://github.com/architect9331/MaaPetit)。
+项目代码采用 [AGPL-3.0-only](LICENSE)。原作者、上游及第三方保留其权利。图片、商标和其他素材不因本仓库公开而改变授权。
