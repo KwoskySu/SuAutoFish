@@ -1,32 +1,15 @@
-SuAutoFish 0.1.3 · 纯策略安装器
-https://github.com/KwoskySu/SuAutoFish
+﻿SuAutoFish 0.1.4 纯策略工具
+支持 Windows x64 的 MaaPetit 0.2.6-beta.6 和 beta.7 完整便携版。
+源码和使用说明见 https://github.com/KwoskySu/SuAutoFish/tree/v0.1.4
 
-适用范围
-Windows x64，.NET Framework 4.8。须已完整解压官方 MaaPetit 0.2.6-beta.6 或 0.2.6-beta.7。
-本工具只调整 Agent 侧五个 Python 文件，保持桌面程序、配置和历史账本。暂停自动更新、游戏遮罩和独立钓鱼页面由官网的完整安装器提供。两套工具不要叠加安装。
+双击运行，或把 MaaPetit.exe 拖入纯策略工具。输入功能编号后按提示选择目录。
+  1 安装 0.1.4    2 卸载    3 检查    4 覆盖 0.1.4
+  5 安装 0.1.3    6 覆盖 0.1.3    7 安装 0.1.2    8 覆盖 0.1.2
 
-运行
-先保存进度。双击 SuAutoFish-Strategy-0.1.3.exe 选择操作，再拖入 MaaPetit.exe 或输入安装目录。也可以直接把 MaaPetit.exe 拖到安装工具图标上。
-1 安装或更新到 0.1.3
-2 卸载并还原当前宿主的原版文件
-3 检查状态和已装版本
-4 覆盖安装 0.1.3
-5 安装或切换到 0.1.2
-6 覆盖安装 0.1.2
-
-普通安装会保护未知修改。覆盖时需要先核对列表并手动输入 OVERWRITE。覆盖前备份到安装目录中的 SuAutoFish-backups。恢复个人修改前请先核对备份中的 SHA256SUMS.txt 和文件版本。
-如目标目录的 MaaPetit 正在运行，必须另行输入 STOP 确认强制停止。自动任务和常驻辅助会中断，未保存进度可能丢失。直接回车取消。本次同意不会被保存。不能通过重定向代替本人确认。
-安装后手动启动，在「鱼塘自动钓鱼 → 抛竿策略 → 甩狙」启用。只有原鱼塘甩狙入口转给优化动作，其他抛竿模式保留原行为。
-0.1.3 在原版 DirectML 生效时启用同帧优化，不支持该设备时使用常规识别。0.1.2 保留旧版识别路径。升级官方客户端前建议先卸载。
-
-命令行
-SuAutoFish-Strategy-0.1.3.exe --install "D:\星布谷地\MaaPetit"
-SuAutoFish-Strategy-0.1.3.exe --install-012 "D:\星布谷地\MaaPetit"
-SuAutoFish-Strategy-0.1.3.exe --status "D:\星布谷地\MaaPetit"
-SuAutoFish-Strategy-0.1.3.exe --uninstall "D:\星布谷地\MaaPetit"
---overwrite 和 --overwrite-012 需要在交互控制台确认。
-退出码 0 表示已安装当前版或操作成功，3 为文件或兼容性检查失败，4 为取消，5 为权限不足，7 为参数无效。状态检查另有 10 代表未安装和 11 代表可更新或修复。
-
-本工具未进行 Windows 代码签名。请对照 GitHub Release 的 SHA256SUMS.txt 核对下载。运行根目录的 build.cmd 可使用 .NET Framework x64 编译器从所附源代码离线重建。
-本工具为 MaaPetit 的非官方二次修改。请遵守游戏规则，自行评估账号风险。上游 https://github.com/architect9331/MaaPetit
-代码许可见 LICENSE。
+普通更新或切换版本优先使用 1、5 或 7。工具保留官方桌面，不提供暂停更新选项。
+运行「鱼塘自动钓鱼 → 抛竿策略 → 甩狙」。0.1.4 的启动日志显示「塘线 1.2.4」。
+如果已安装完整界面版，请先使用对应管理器卸载。
+覆盖可能替换其他插件的修改。确认覆盖需手动输入 OVERWRITE，将在 SuAutoFish-backups 中保留备份。
+遇到原版脚本损坏，按工具提示把匹配的官方便携 ZIP 放在工具或客户端目录。
+如需停止正在运行的 MaaPetit，需另行输入 STOP。正在运行的任务会中断，未保存进度可能丢失。
+回车或其他输入取消。卸载只还原受管理的文件，保留历史渔获。请在升级客户端前卸载。

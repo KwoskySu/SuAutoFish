@@ -1,0 +1,23 @@
+<Project ToolsVersion="4.0" DefaultTargets="CompileViews" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Fx>$(MSBuildToolsPath)</Fx>
+    <OutPath>$(MSBuildProjectDirectory)\res\</OutPath>
+  </PropertyGroup>
+  <UsingTask TaskName="Microsoft.Build.Tasks.Windows.MarkupCompilePass1" AssemblyFile="$(Fx)\WPF\PresentationBuildTasks.dll"/>
+  <UsingTask TaskName="Microsoft.Build.Tasks.Windows.ResourcesGenerator" AssemblyFile="$(Fx)\WPF\PresentationBuildTasks.dll"/>
+  <ItemGroup>
+    <Views Include="Manager.xaml;StopPrompt.xaml"/>
+    <Framework Include="$(Fx)\mscorlib.dll;$(Fx)\System.dll;$(Fx)\System.Core.dll;$(Fx)\System.Xml.dll;$(Fx)\System.Xaml.dll;$(Fx)\WPF\WindowsBase.dll;$(Fx)\WPF\PresentationCore.dll;$(Fx)\WPF\PresentationFramework.dll"/>
+  </ItemGroup>
+  <Target Name="CompileViews">
+    <MakeDir Directories="$(OutPath)"/>
+    <MarkupCompilePass1 AssemblyName="SuAutoFish-0.1.4" Language="C#" LanguageSourceExtension=".cs"
+      RootNamespace="SuAutoFish" OutputPath="$(OutPath)" PageMarkup="@(Views)" References="@(Framework)"
+      AlwaysCompileMarkupFilesInSeparateDomain="true" OutputType="WinExe" HostInBrowser="false">
+      <Output TaskParameter="GeneratedBamlFiles" ItemName="Generated"/>
+    </MarkupCompilePass1>
+    <ItemGroup><BinaryView Include="$(OutPath)Manager.baml;$(OutPath)StopPrompt.baml"/></ItemGroup>
+    <ResourcesGenerator ResourceFiles="@(BinaryView)" OutputPath="$(OutPath)" OutputResourcesFile="$(OutPath)SuAutoFish-0.1.4.g.resources"/>
+  </Target>
+</Project>
+

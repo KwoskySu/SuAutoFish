@@ -7,7 +7,7 @@ import { useShell } from '../shell/ShellContext';
 import { MobileNavTrigger } from '../shell/MobileNavTrigger';
 import { Fan } from './Fan';
 import { Choice } from './Choice';
-import { strategyVersion, versions, choose, opt, enhancedGpu, isPond } from './flow';
+import { strategyVersion, versionFromBuild, versions, choose, opt, enhancedGpu, isPond } from './flow';
 import { Catches, Reader, Sheet } from './Reader';
 import { Settings } from './Settings';
 import { activeStart, fallbackCards, journal, recap, runNumbers, type Entry } from './journal';
@@ -143,8 +143,8 @@ export default function SuAutoFishPage(){
   },[canShow,story,ready,actions,caught,casts,live,quality]);
   const shown=useMemo(()=>fan.map(entry=>{
     if(entry.caption!==PRODUCT||entry.id.startsWith('recap-'))return entry;
-    const previous=!live&&data?.pond_build==='塘线 1.2.2'&&!entry.id.startsWith('guide-');
-    return {...entry,caption:previous?'SuAutoFish 0.1.2':product};
+    const previous=!live&&data?.pond_build&&!entry.id.startsWith('guide-');
+    return {...entry,caption:previous?versionFromBuild(data?.pond_build):product};
   }),[fan,live,data?.pond_build,product]);
   const focusIndex=canShow?fan.length-3:2;
   const chosen=selectedEvent==null?-1:fan.findIndex(e=>e.id===selectedEvent);

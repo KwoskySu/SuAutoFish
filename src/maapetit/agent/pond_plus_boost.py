@@ -1,4 +1,4 @@
-# Local MaaPetit 0.2.6-beta.6 add-on, 2026-12-15. Modified for separate pond flick mode, AGPL-3.0-only.
+# Local MaaPetit 0.2.6-beta.6 add-on, 2026-12-16. Modified for separate pond flick mode, AGPL-3.0-only.
 """Fish-pond flick mode only. No input hooks, background jobs or changes to the global profile."""
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from maapetit.agent.pond_plus_vision import (
 )
 from maapetit.agent.task_control import task_time
 
-BUILD = "塘线 1.2.3"
+BUILD = "塘线 1.2.4"
 # No component may retain a frame or a detection across captures. Some devices recycle the frame buffer.
 @lru_cache(maxsize=1)
 def _tables():
@@ -37,10 +37,26 @@ def _tables():
         u8(g * 0.72 + b * 0.15),
     )
 
+@lru_cache(maxsize=1)
+def _warm_palette():
+    _,blue,green,_=_tables()
+    return cv2.merge((blue,green,np.zeros_like(blue)))
+
 def normalized_image(img, *, is_warm_sunset):
     dark, blue, green, red = _tables()
     if not is_warm_sunset:
         return cv2.LUT(img, dark)
+    # Pack exact integer coordinates for the original 256x256 float32 tables.
+    # B is the high axis for both lookups. No pixel interpolation or stale frames.
+    if (np.little_endian and img.dtype==np.uint8 and img.ndim==3 and img.shape[2]==3
+            and 0<min(img.shape[:2]) and max(img.shape[:2])<32767):
+        coords=np.empty((*img.shape[:2],2),np.int16)
+        xy=coords.view(np.uint8).reshape(*img.shape[:2],4)
+        cv2.mixChannels([img],[xy],[1,0,-1,1,0,2,-1,3])
+        dst=cv2.remap(_warm_palette(),coords,None,cv2.INTER_NEAREST)
+        cv2.mixChannels([img],[xy],[2,0])
+        cv2.insertChannel(cv2.remap(red,coords,None,cv2.INTER_NEAREST),dst,2)
+        return dst
     # Construct 16-bit (B,G) and (B,R) offsets. The table reproduces the original
     # float32 multiply/clip/truncate including rounding at exact integer boundaries.
     b, g, r = cv2.split(img)
@@ -81,6 +97,35 @@ def _backend(m):
     net = getattr(m, "_net", None)
     return getattr(net, "backend_device", getattr(m,"backend","unavailable"))
 
+@dataclass(frozen=True)
+class WaterObservation:
+    """Only for callers that consume the water channel. Never used by steering."""
+    water_mask: np.ndarray
+    water_px: int
+
+def _water_forward(model,frame):
+    """Same native weights, crop, softmax and 0.50 threshold. Omit soil and line postprocessing."""
+    if type(model) is not InlandSegmenterAI or getattr(model,"_net",None) is None or frame.size==0:
+        return model.segment(frame,refine_white_line_cv=False)
+    from maapetit.agent.inland_ai import _infer_net
+    dims=(model.input_w,model.input_h)
+    small=cv2.resize(frame,dims,interpolation=cv2.INTER_AREA)
+    blob=cv2.dnn.blobFromImage(small,1./255.,dims,swapRB=True,crop=False)
+    with model._lock:
+        if model._net is None:
+            return None
+        output=_infer_net(model._net,blob)
+    logits=output[0] if output.ndim==4 else output
+    if logits.ndim!=3 or logits.shape[0] not in (3,4):
+        return model.segment(frame,refine_white_line_cv=False)
+    # Subtract into independent storage. The ONNX result may belong to the runtime.
+    ex=logits-np.max(logits,axis=0,keepdims=True)
+    np.exp(ex,out=ex)
+    water=((ex[2]/np.sum(ex,axis=0))>=.50).astype(np.uint8)*255
+    water=cv2.morphologyEx(water,cv2.MORPH_OPEN,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(3,3)))
+    water=cv2.resize(water,(frame.shape[1],frame.shape[0]),interpolation=cv2.INTER_NEAREST)
+    return WaterObservation(water,int(cv2.countNonZero(water)))
+
 class PondModels:
     """Own only the two models used here. Do not change an agent-wide singleton or the user's GPU setting."""
     def __init__(self, log, *, optimized_gpu=False, line_model="v6"):
@@ -91,6 +136,7 @@ class PondModels:
         self._pool=None
         self.line_model=line_model
         self.pair_count=0
+        self.water_only_count=0
         self.pair_seconds=0.
         self._build()
         if optimized_gpu:
@@ -188,11 +234,24 @@ class PondModels:
         hits=[hit for hit in raw if not hud[_inside(hud,hit)]]
         return near_water(hits,water,INLAND_WATER_MAX_DIST_PX if water is not None else None)
 
-    def scan(self,img,*,refine=True,scout=False,for_escape=False,min_water=2000):
+    def water(self,img):
+        try:
+            result=_water_forward(self.seg,img)
+        except (AttributeError,ImportError,ValueError,TypeError):
+            return self.segment(img,refine_white_line_cv=False)
+        except (ort.OrtCtypesError,RuntimeError,OSError,cv2.error) as err:
+            self._fallback(err)
+            return self.segment(img,refine_white_line_cv=False)
+        self.water_only_count+=1
+        return result
+
+    def scan(self,img,*,refine=True,scout=False,for_escape=False,min_water=2000,water_only=False):
         """Own two different DML sessions. Finish both before touching any input, capture or fallback.
         Only the original BGR pass can overlap the segmentation. Lighting normalization,
         HUD, route, water, rarity and target selection always use this frame's actual results.
         """
+        if water_only and refine:
+            raise ValueError("water-only results are not suitable for route planning")
         raw=None
         if self.parallel:
             started=_perf.perf_counter()
@@ -202,7 +261,12 @@ class PondModels:
                     conf_gold=INLAND_AI_CONF_GOLD,min_y=65,max_y=int(img.shape[0]),
                     player_xy=PLAYER_SCREEN_CENTER)
                 try:
-                    seg=self.seg.segment(img,refine_white_line_cv=refine)
+                    # Do not call water() here: its CPU fallback may close a busy model.
+                    if water_only:
+                        seg=_water_forward(self.seg,img)
+                        self.water_only_count+=1
+                    else:
+                        seg=self.seg.segment(img,refine_white_line_cv=refine)
                 finally:
                     # No capture or model teardown may race a previous frame's GPU work.
                     wait_for_futures((future,))
@@ -211,9 +275,9 @@ class PondModels:
                 self._disable_pair()
                 self._log(f"优化显卡加速已回退（{type(err).__name__}），本帧重新串行识别。",detail=False)
                 # Existing per-model DML -> CPU fallback remains in effect on a second failure.
-                return self.scan(img,refine=refine,scout=scout,for_escape=for_escape,min_water=min_water)
+                return self.scan(img,refine=refine,scout=scout,for_escape=for_escape,min_water=min_water,water_only=water_only)
         else:
-            seg=self.segment(img,refine_white_line_cv=refine)
+            seg=self.water(img) if water_only else self.segment(img,refine_white_line_cv=refine)
         water=seg.water_mask if seg is not None and seg.water_px>=min_water else None
         if scout and water is None:
             raw=None  # ordinary detector threshold and NMS when there is no trustworthy water
@@ -226,8 +290,8 @@ class PondModels:
     def shadows(self,img,wm=None,*,for_escape=False,mask_supplied=False,scout=False,first_pass=None):
         if wm is None and not mask_supplied:
             if self.parallel:
-                return self.scan(img,refine=False,scout=scout,for_escape=for_escape,min_water=2500)[1]
-            seg=self.segment(img,refine_white_line_cv=False)
+                return self.scan(img,refine=False,water_only=True,scout=scout,for_escape=for_escape,min_water=2500)[1]
+            seg=self.water(img)
             wm=seg.water_mask if seg is not None and seg.water_px>=2500 else None
         return detect_inland_fish_shadows(
             img, water_mask=wm, use_inland_seg=False, pond_model=self,
@@ -1306,7 +1370,7 @@ class CastWatch:
         paired_hits=None
         if (isinstance(pair_owner,PondModels) and pair_owner.parallel and self.segment is not None
                 and self.with_water is not None and (self.anchor is not None or self.drop is not None)):
-            sg,paired_hits=pair_owner.scan(frame,refine=False,for_escape=True)
+            sg,paired_hits=pair_owner.scan(frame,refine=False,for_escape=True,water_only=True)
             if sg is None or sg.water_px<2000:
                 paired_hits=None
         else:

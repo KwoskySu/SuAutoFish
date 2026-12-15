@@ -66,7 +66,7 @@ export function Settings({flow,task,close,toFlow,saved}:Props) {
           aria-pressed={selected(o,'TargetQuality','all')===k} onClick={()=>set('TargetQuality',choose(k))}>{v}</button>)}
       </div>
       {switcher('PondPlusGpu','显卡加速',true,<Cpu/>)}
-      {strategyVersion(o)==='v013'&&<>
+      {strategyVersion(o)!=='v012'&&<>
         {switcher('PondPlusGpuOptimized','优化显卡加速',false,<Zap/>)}
         <p className="sf-hint sf-gpu-help">同时识别同一帧的水面和鱼影。开启时会一并打开显卡加速，设备不支持时自动回退。</p>
       </>}

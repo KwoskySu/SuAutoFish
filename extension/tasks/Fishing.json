@@ -1546,8 +1546,24 @@
       "type": "select",
       "label": "$option.PondFlickPlus.Version",
       "description": "$option.PondFlickPlus.Version.description",
-      "default_case": "v013",
+      "default_case": "v014",
       "cases": [
+        {
+          "name": "v014",
+          "label": "0.1.4",
+          "option": [
+            "InlandLakeFishing_PondPlusGpuOptimized"
+          ],
+          "pipeline_override": {
+            "MaaPetit_InlandLakeFishing": {
+              "custom_action": "maapetit.pond_flick_plus",
+              "custom_action_param": {
+                "cast_strategy": "flick_cast",
+                "pond_boost": true
+              }
+            }
+          }
+        },
         {
           "name": "v013",
           "label": "0.1.3",
@@ -1556,7 +1572,7 @@
           ],
           "pipeline_override": {
             "MaaPetit_InlandLakeFishing": {
-              "custom_action": "maapetit.pond_flick_plus",
+              "custom_action": "maapetit.pond_flick_v013",
               "custom_action_param": {
                 "cast_strategy": "flick_cast",
                 "pond_boost": true

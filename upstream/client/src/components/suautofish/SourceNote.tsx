@@ -5,13 +5,13 @@ import { useState } from 'react';
 
 export const upstreamUrl='https://github.com/architect9331/MaaPetit';
 export const sourceUrl='https://github.com/KwoskySu/SuAutoFish';
-export const releaseUrl=sourceUrl+'/releases/tag/v0.1.3';
+export const releaseUrl=sourceUrl+'/releases/tag/v0.1.4';
 
 export function SourceLink({mode='compact'}:{mode?:'compact'|'full'|'release'}) {
   const [failed,setFailed]=useState(false);
   const release=mode==='release';
   const href=release?releaseUrl:sourceUrl;
-  const label=release?'纯策略版 v0.1.3 · 安装包与说明':'SuAutoFish 项目源码';
+  const label=release?'纯策略版 v0.1.4 · 安装包与说明':'SuAutoFish 项目源码';
   return <a href={href} aria-label={label} title={href}
     target="_blank" rel="noreferrer noopener" className={'sf-source-git sf-source-'+mode}
     onClick={e=>{
@@ -44,10 +44,10 @@ export function ProjectLink({full=false,code=false}:{full?:boolean;code?:boolean
 export function SourceNote() {
   return <div className="sf-scroll sf-source-info">
     <h3><LibraryBig/>MaaPetit 鱼塘钓鱼二次修改版</h3>
-    <p>SuAutoFish 0.1.3 是基于 MaaPetit 原版鱼塘钓鱼策略的非官方修改版，包含沿线斜走、甩狙抛竿和渔获展示。其他钓鱼模式仍使用原版逻辑。</p>
+    <p>SuAutoFish 0.1.4 是基于 MaaPetit 原版鱼塘钓鱼策略的非官方修改版，包含沿线斜走、甩狙抛竿和渔获展示。其他钓鱼模式仍使用原版逻辑。</p>
     <ProjectLink full/>
     <h3><Github/>SuAutoFish 项目源码</h3>
-    <p>项目代码以 AGPL-3.0-only 许可开源，包含桌面界面、两套鱼塘策略和安装器。GitHub 提供纯策略安装包。右上角可选择 0.1.3 或 0.1.2，切换策略无需重新安装。</p>
+    <p>项目代码以 AGPL-3.0-only 许可开源，包含桌面界面、三套鱼塘策略和安装器。GitHub 提供纯策略安装包。右上角可选择 0.1.4、0.1.3 或 0.1.2，切换策略无需重新安装。</p>
     <div className="sf-source-links">
       <SourceLink mode="full"/>
       <SourceLink mode="release"/>

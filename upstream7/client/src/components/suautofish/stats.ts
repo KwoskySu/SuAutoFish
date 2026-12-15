@@ -3,7 +3,7 @@ import { PRODUCT, STRATEGY } from './flow';
 
 const storedProduct = (s:FishingSessionEntry)=>{
   const tag=s.meta?.su_auto_fish;
-  return (tag===PRODUCT||tag==='SuAutoFish 0.1.2') ? tag:'';
+  return (tag===PRODUCT||tag==='SuAutoFish 0.1.3'||tag==='SuAutoFish 0.1.2') ? tag:'';
 };
 export function isSuSession(s:FishingSessionEntry) {
   return s.mode==='inland_lake' && (s.meta?.cast_strategy===STRATEGY || !!storedProduct(s));

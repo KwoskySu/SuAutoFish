@@ -25,9 +25,9 @@ using MessageBox=System.Windows.MessageBox;
 
 [assembly: AssemblyTitle("SuAutoFish 插件管理器")]
 [assembly: AssemblyDescription("MaaPetit 鱼塘钓鱼二次修改版 · 离线安装与还原工具")]
-[assembly: AssemblyProduct("SuAutoFish 0.1.3")]
-[assembly: AssemblyVersion("0.1.3.0")]
-[assembly: AssemblyFileVersion("0.1.3.0")]
+[assembly: AssemblyProduct("SuAutoFish 0.1.4")]
+[assembly: AssemblyVersion("0.1.4.0")]
+[assembly: AssemblyFileVersion("0.1.4.0")]
 [assembly: AssemblyCompany("SuAutoFish")]
 
 namespace SuAutoFish {
@@ -62,7 +62,7 @@ namespace SuAutoFish {
     }
     public Manager(string initial,bool preview=false){
       rendering=preview;
-      using(var s=Engine.Resource("Manager.xaml"))Window=(Window)XamlReader.Load(s);
+      Window=(Window)Application.LoadComponent(new Uri("/SuAutoFish-0.1.4;component/Manager.xaml",UriKind.Relative));
       var avatar=ImageFile("avatar.png");
       Node<Border>("Avatar").Background=Art(avatar);Window.Icon=avatar;
       night=ImageFile("stars.png");day=ImageFile("meadow.png");
@@ -257,7 +257,7 @@ namespace SuAutoFish {
         .Select(x=>x.Name).ToArray();
       string summary=conflicts.Length==0?"将重新写入 SuAutoFish 桌面程序和鱼塘组件。":
           "同时还原以下冲突文件（其他插件对此处的修改将被替换）\n"+String.Join("\n",conflicts);
-      string warning="覆盖安装 SuAutoFish 0.1.3\n"+root+"\n\n"+summary+
+      string warning="覆盖安装 SuAutoFish 0.1.4\n"+root+"\n\n"+summary+
         "\n\n写入前，原文件会备份到安装目录中的 SuAutoFish-backups。自动流和历史渔获将保留。"+
         "\n如需停止正在运行的 MaaPetit，将另行请求确认。\n\n确认覆盖安装？";
       return (owner==null?MessageBox.Show(warning,"SuAutoFish · 覆盖安装",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No):
@@ -281,6 +281,7 @@ namespace SuAutoFish {
       string op=overwrite?"覆盖安装":info.State==Mode.Installed&&install?"应用设置":install?(info.State==Mode.Upgrade?"更新":"安装"):"卸载";
       status(2,"检查安装文件和正在运行的客户端…");
       var baseline=Engine.ValidateInputs(info.Root,overwrite);
+      Engine.CheckRecovery(info.Root);
       if(overwrite){
         if(!ConfirmReplace(owner,info.Root))throw new OperationCanceledException();
         if(Engine.ValidateInputs(info.Root,true)!=baseline)throw new IOException("文件在确认期间已变化，已取消。");

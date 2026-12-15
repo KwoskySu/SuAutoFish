@@ -22,7 +22,7 @@ def check(root,addon,tmp):
         # Maa replaces custom_action_param as a whole. Use the exact layers generated
         # by the host frontend instead of sending raw unmerged option fragments.
         actual=read(Path(__file__).with_name('real-pipeline'+host[-1]+'.json'))
-        assert len(actual)==8
+        assert len(actual)==12
         for combination in actual:
             ver=combination['ver']
             gpu=combination['gpu']
@@ -36,8 +36,8 @@ def check(root,addon,tmp):
             args=data['custom_action_param']
             direct=r.get_node_data(acc)['action']['param']['custom_action_param']['enabled']
             assert args['cast_strategy']=='flick_cast' and args['pond_boost']
-            assert args['pond_gpu_optimized']==(ver=='v013' and extra)
-            assert direct==(gpu or (ver=='v013' and extra))
+            assert args['pond_gpu_optimized']==(ver in ('v013','v014') and extra)
+            assert direct==(gpu or (ver in ('v013','v014') and extra))
             assert args['record_harvest'] and args['target_quality']=='gold_priority'
             states.append((ver,data))
         (tmp/'states.json').write_text(json.dumps(states),'utf8')
@@ -48,16 +48,16 @@ def check(root,addon,tmp):
     import maapetit.agent.registration as reg
     token=reg._LOCAL_REGISTRATION.set(True)
     try:
-        import maapetit.agent.main as main
-        from maapetit.agent.action import pond_flick_plus as a,pond_flick_v012 as old
+        import maapetit.agent.suaf_launch as main
+        from maapetit.agent.action import pond_flick_plus as a,pond_flick_v012 as old,pond_flick_v013 as middle
         from maapetit.agent import pond_plus_boost as pb,pond_plus_vision as pv
         from maapetit.agent import pond_v012_boost as prev
     finally:reg._LOCAL_REGISTRATION.reset(token)
     assert all(Path(m.__file__).is_relative_to(d) for m in (a,old,pb,pv,prev,main))
-    assert pb.BUILD=='塘线 1.2.3' and prev.BUILD=='塘线 1.2.2'
+    assert pb.BUILD=='塘线 1.2.4' and middle._boost.BUILD=='塘线 1.2.3' and prev.BUILD=='塘线 1.2.2'
     assert 'maapetit.inland_lake_fishing' in reg._ACTION_TYPES
     for ver,data in read(tmp/'states.json'):
-            m=old if ver=='v012' else a
+            m={'v012':old,'v013':middle,'v014':a}[ver]
             args=data['custom_action_param']
             handler=reg._ACTION_TYPES[data['custom_action']]
             assert handler.__module__==m.__name__
@@ -65,11 +65,110 @@ def check(root,addon,tmp):
             with patch.object(m,'Runtime',return_value=rt),patch.object(m,'run_inland_lake_fishing',return_value=Obj(succeeded=True)) as f:
                 assert inspect.unwrap(handler.run)(handler(),object(),Obj(custom_action_param=json.dumps(args)))
                 assert f.call_args.args[2]==args
-    print('PASS',host, '8 native option combinations and both real registrations')
+    print('PASS',host, '12 native option combinations and three real registrations')
     import numpy as np,cv2
     from maapetit.agent.coastal_vision import FishShadow
     def fish(x,y,dist,gold=False):
         return FishShadow(cx=x,cy=y,area_px=900,peak_contrast=80,box=(x-6,y-6,12,12),dist_to_player=dist,is_gold=gold,source='ai_fish')
+    # Check every intensity pair and include reversed / non-contiguous input.
+    from maapetit.agent import pond_v013_vision as prior_vision
+    rng=np.random.default_rng(20261216)
+    grid=np.zeros((256,256,3),dtype=np.uint8)
+    grid[:,:,0]=np.arange(256,dtype=np.uint8)[:,None]
+    grid[:,:,1]=np.arange(256,dtype=np.uint8)[None,:]
+    grid[:,:,2]=255-grid[:,:,1]
+    for sample in [grid,grid[::-1,::-1],rng.integers(0,256,(154,242,3),dtype=np.uint8)[::2,1::2]]:
+        for warm in [False,True]:
+            reference=prior_vision._normalize_water_for_fish_det(sample,is_warm_sunset=warm)
+            assert np.array_equal(pb.normalized_image(sample,is_warm_sunset=warm),reference)
+    for height,width in [(9,12),(59,119),(720,1280)]:
+        roads=(rng.random((height,width))<.0005).astype(np.uint8)*255
+        wet=(rng.random((height,width))<.18).astype(np.uint8)*255
+        roads[0,0]=roads[-1,-1]=255
+        expanded=cv2.dilate(np.where(wet,0,roads).astype(np.uint8),cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(49,49)))
+        for x,y in [(0,0),(width-1,height-1),(0,height-1),(width-1,0)]+list(zip(rng.integers(0,width,400),rng.integers(0,height,400))):
+            assert pv._road_at(x,y,roads,wet)==bool(expanded[y,x] and not wet[y,x])
+    print('PASS exact color transforms and 1212 localized road tests including edges')
+    bank=np.zeros((720,1280),np.uint8)
+    bank[:,:518]=255
+    lake=Obj(water_px=cv2.countNonZero(bank),water_mask=bank)
+    target=fish(355,370,296)
+    view=rng.integers(0,256,(720,1280,3),dtype=np.uint8)
+    edge=a._measure_shore_distance_px((target.cx,target.cy),bank)
+    keys=a._choose_shore_approach_keys(target,bank)
+    assert keys==('left',) and a._eligible_wall(target,bank,edge,keys),(keys,edge)
+    assert not a._eligible_wall(fish(355,370,296,True),bank,edge,keys)
+    assert not a._eligible_wall(target,bank,edge,('left','up'))
+    assert not a._eligible_wall(target,bank,edge,None)
+    assert not a._eligible_wall(target,None,edge,keys)
+    assert not a._eligible_wall(target,bank*0,edge,keys)
+    assert a._stationary_pair(view,view.copy()) is None
+    assert a._stationary_pair(view,np.roll(view,18,1)) is None
+    assert a._stationary_pair(view,None) is None
+    assert a._stationary_pair(np.zeros_like(view),np.full_like(view,23)) is None
+    assert a._recent_wall({keys:(100,edge,3)},keys,edge,159)==0
+    assert a._recent_wall({keys:(100,edge,3)},keys,edge+22,103)==0
+    assert a._recent_wall({keys:(100,edge,3)},('right',),edge,103)==0
+    assert a._recent_wall({keys:(100,edge,3)},keys,edge,104)==3
+    with patch.object(a.task_time,'monotonic',return_value=10.5):
+        assert abs(a._fresh_delay(.1,10.475,.015)-.075)<1.e-6
+        assert abs(a._fresh_delay(.1,10.,.015)-.015)<1.e-6
+        assert abs(a._fresh_delay(.1,11.,.015)-.1)<1.e-6
+    def contact(memory,case='stable'):
+        buffer=view.copy()
+        held=set()
+        keys_down=[];wait=[];logs=[]
+        def down(key):
+            assert key not in held
+            held.add(key)
+        def move(seconds,restore):
+            assert held==set(keys) and not restore
+            keys_down.append(seconds)
+        def capture():
+            assert not held
+            if case!='recycled':
+                # Same physical array as the first frame. Only the scene outside
+                # the motion estimate moves for two successive observations.
+                buffer[75:87,70:82]^=255
+                if case=='motion':
+                    buffer[:]=np.roll(buffer,24,axis=1)
+            return buffer
+        adapter=Obj(check=lambda:None,bindings={k:k for k in keys},_down=down,wait=move)
+        rt=Obj(stopped=False,capture=capture,log=lambda message,**kw:logs.append(message))
+        def pause(seconds):
+            assert not held
+            wait.append(seconds)
+            if case=='stop' and seconds==.056:rt.stopped=True
+        rt.sleep=pause
+        def detect(frame):
+            assert frame is not None and not held
+            return [] if case=='lost' else [target]
+        with patch.object(a,'release_binding',lambda ad,key:held.remove(key)):
+            result=a._approach_shore_airwall(rt,adapter,target,buffer,
+                detect_fish=detect,plan_line_fn=lambda _:Obj(found=False),
+                target_quality='all',skip_zones=[],water_mask=bank,
+                segment_frame=lambda _:None if case=='dry' else lake,
+                fast=True,bank_memory=memory)
+        assert not held
+        return result,keys_down,sum(keys_down)+sum(wait)
+    memory={}
+    first,step,ordinary=contact(memory)
+    assert first.verified_wall and not first.quick_wall and len(step)==2,(first.verified_wall,step,memory)
+    second,step,_=contact(memory)
+    assert second.verified_wall and not second.quick_wall and len(step)==2
+    last,step,accelerated=contact(memory)
+    assert last.verified_wall and last.quick_wall and last.target==target and len(step)==1 and accelerated<ordinary
+    for mode in ['recycled','dry','motion']:
+        result,step,_=contact(memory.copy(),mode)
+        assert not result.quick_wall,mode
+        if mode!='motion':assert len(step)==2
+    stopped,step,_=contact(memory.copy(),'stop')
+    assert stopped.target is None and not stopped.quick_wall and len(step)==1
+    lost,step,_=contact(memory,'lost')
+    assert lost.target is None and keys not in memory
+    print('PASS same-bank verification, reused buffers, stale input, movement, water loss, stop and re-acquisition. Simulated waits %.3fs -> %.3fs.'%(ordinary,accelerated))
+
+
     for scale in [1,2]:
         center=(160*scale,180*scale);im=np.zeros((720*scale,320*scale,3),np.uint8);water=np.full((720,320),255,np.uint8)
         cv2.circle(im,center,12*scale,(255,255,255),-1)

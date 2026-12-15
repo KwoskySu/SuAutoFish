@@ -1,4 +1,4 @@
-# Local MaaPetit 0.2.6-beta.6 add-on, 2026-12-15. Modified for separate pond flick mode, AGPL-3.0-only.
+# Local MaaPetit 0.2.6-beta.6 add-on, 2026-12-16. Modified for separate pond flick mode, AGPL-3.0-only.
 """Inland lake fish detection, land-barrier filtering, and bobber localization helpers for 《星布谷地》(Petit Planet).
 
 Combines the bundled YOLOv8n fish shadow detector (`FishDetectorAI`, `resource/model/fish/fish_det.onnx`)
@@ -136,6 +136,18 @@ def _normalize_water_for_fish_det(bgr: Frame, *, is_warm_sunset: bool) -> Frame:
     return np.clip(f * 1.42 + 14.0, 0.0, 255.0).astype(np.uint8)
 
 
+_ROAD_KERNEL=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(49,49))
+
+def _road_at(x,y,road,water):
+    """Evaluate the stock 49x49 ellipse at a single post-NMS center."""
+    if water[y,x]:
+        return False
+    h,w=road.shape
+    y0=max(0,y-24); y1=min(y+25,h)
+    x0=max(0,x-24); x1=min(x+25,w)
+    kernel=_ROAD_KERNEL[y0-y+24:y1-y+24,x0-x+24:x1-x+24]
+    return bool(np.any((road[y0:y1,x0:x1]>0)&(water[y0:y1,x0:x1]==0)&(kernel!=0)))
+
 def detect_inland_fish_shadows(
     bgr: Frame,
     *,
@@ -179,13 +191,18 @@ def detect_inland_fish_shadows(
             y = max(0, min(h-1, int(round(hit.cy))))
             if eff_water[y,x] == 0:
                 if full_mask is None:
-                    full_mask = _build_inland_exclusion_mask(
-                        bgr, player_xy=player_xy, mask_route_line=True, water_mask=eff_water,
-                    )
-                if full_mask[y,x]:
+                    full_mask = detect_route_line(bgr)
+                if _road_at(x,y,full_mask,eff_water):
                     continue
             kept.append(hit)
         return kept
+
+    # A truly empty daytime first pass needs no HUD, player or route mask.
+    # Twilight and dim scenes always keep the native second pass.
+    is_warm_sunset, is_dim_night = _classify_water_lighting(bgr, eff_water)
+    if (first_pass is not None and not first_pass and pond_model is not None and exclude_xy is None
+            and not is_warm_sunset and not is_dim_night):
+        return []
 
     hud_and_land = _build_inland_exclusion_mask(
         bgr,
@@ -214,7 +231,6 @@ def detect_inland_fish_shadows(
         )
 
     ai_hits = screen_road(ai_hits)
-    is_warm_sunset, is_dim_night = _classify_water_lighting(bgr, eff_water)
     if eff_water is not None and (is_warm_sunset or is_dim_night):
         normalize = _normalize_water_for_fish_det if pond_model is None else pond_model.normalize
         norm_bgr = normalize(bgr, is_warm_sunset=is_warm_sunset)

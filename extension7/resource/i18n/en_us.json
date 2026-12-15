@@ -594,5 +594,5 @@
   "option.PondFlickPlus.OptGpu": "Optimized GPU acceleration",
   "option.PondFlickPlus.OptGpu.description": "Process water and fish from the same frame in parallel. Requests DirectML and falls back to normal recognition when unavailable.",
   "option.PondFlickPlus.Version": "Strategy version",
-  "option.PondFlickPlus.Version.description": "Select 0.1.3 or 0.1.2 for the next run of this pond task."
+  "option.PondFlickPlus.Version.description": "Use 0.1.4 for faster shore and detection decisions, or select 0.1.3 or 0.1.2. Takes effect on the next run."
 }

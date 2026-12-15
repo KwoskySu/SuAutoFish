@@ -25,21 +25,21 @@ function generate(ver:string,gpu:boolean,enhanced:boolean,strategy='pond_flick_p
 }
 describe('SuAutoFish actual task pipeline',()=>{
   it('preserves nested strategy, GPU and base fishing fields together',()=>{
-    for (const v of ['v012','v013'])for(const gpu of [true,false])for(const extra of [true,false]){
+    for (const v of ['v012','v013','v014'])for(const gpu of [true,false])for(const extra of [true,false]){
       const layers=generate(v,gpu,extra);
       const config=Object.assign({},...layers.map((o:Record<string,object>)=>o[lake]));
       const direct=Object.assign({},...layers.map((o:Record<string,object>)=>o[acc]));
-      expect(config.custom_action).toBe(v==='v012'?'maapetit.pond_flick_v012':'maapetit.pond_flick_plus');
+      expect(config.custom_action).toBe(v==='v014'?'maapetit.pond_flick_plus':'maapetit.pond_flick_'+v);
       expect(config.custom_action_param).toMatchObject({cast_strategy:'flick_cast',pond_boost:true,
-        pond_gpu_optimized:v==='v013'&&extra,target_quality:'gold_priority',enable_sprint:true,record_harvest:true});
-      expect(direct.custom_action_param.enabled).toBe(gpu||(v==='v013'&&extra));
+        pond_gpu_optimized:v!=='v012'&&extra,target_quality:'gold_priority',enable_sprint:true,record_harvest:true});
+      expect(direct.custom_action_param.enabled).toBe(gpu||(v!=='v012'&&extra));
       selections.push({ver:v,gpu,extra,layers});
     }
     if(process.env.SUAF_TEST_PIPELINE)writeFileSync(process.env.SUAF_TEST_PIPELINE,JSON.stringify(selections));
   });
   it('does not change the two original routes',()=>{
     for(const strategy of ['center_recheck','flick_cast']){
-      const layers=generate('v013',true,true,strategy);
+      const layers=generate('v014',true,true,strategy);
       const param=Object.assign({},...layers.map((o:Record<string,object>)=>o[lake])).custom_action_param;
       expect(param.cast_strategy).toBe(strategy);
       expect(param.pond_boost).toBeUndefined();

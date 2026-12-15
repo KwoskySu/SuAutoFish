@@ -148,6 +148,7 @@ def detect_inland_fish_shadows(
     water_mask: Frame | None = None,
     use_inland_seg: bool = True,
     pond_model=None,
+    first_pass=None,
 ) -> list[FishShadow]:
     """Detect fish shadows and gold-rimmed fish on an inland lake (using `inland_seg` water mask if present)."""
     fish_ai = get_fish_detector() if pond_model is None else pond_model
@@ -193,21 +194,24 @@ def detect_inland_fish_shadows(
         water_mask=eff_water,
     )
     eff_max_y = int(bgr.shape[0]) if max_y is None else int(max_y)
-    ai_hits = list(
-        fish_ai.detect(
-            bgr,
-            conf_fish=conf_fish,
-            conf_gold=conf_gold,
-            min_y=65,
-            max_y=eff_max_y,
-            hud_mask=hud_and_land,
-            exclude_xy=exclude_xy,
-            water_mask=eff_water,
-            max_water_dist_px=INLAND_WATER_MAX_DIST_PX if eff_water is not None else None,
-            pier_mask=None,
-            player_xy=player_xy,
+    if first_pass is not None and pond_model is not None and exclude_xy is None:
+        ai_hits = list(pond_model.filter_first_pass(first_pass, hud_and_land, eff_water))
+    else:
+        ai_hits = list(
+            fish_ai.detect(
+                bgr,
+                conf_fish=conf_fish,
+                conf_gold=conf_gold,
+                min_y=65,
+                max_y=eff_max_y,
+                hud_mask=hud_and_land,
+                exclude_xy=exclude_xy,
+                water_mask=eff_water,
+                max_water_dist_px=INLAND_WATER_MAX_DIST_PX if eff_water is not None else None,
+                pier_mask=None,
+                player_xy=player_xy,
+            )
         )
-    )
 
     ai_hits = screen_road(ai_hits)
     is_warm_sunset, is_dim_night = _classify_water_lighting(bgr, eff_water)
@@ -494,6 +498,63 @@ def detect_inland_bobber(
             best_xy = (int(round(cx)), int(round(cy)))
     return best_xy
 
+
+# From MaaPetit beta.7 (1afea251), also available to the beta.6 adapter.
+_RIPPLE_INNER_RADIUS_PX: float = 14.0
+_RIPPLE_OUTER_RADIUS_PX: float = 45.0
+_RIPPLE_WHITE_S_MAX: int = 120
+_RIPPLE_WHITE_V_MIN: int = 140
+_RIPPLE_MIN_RATIO: float = 0.11
+
+def detect_inland_bobber_ripple(
+    bgr: Frame,
+    water_mask: Frame | None,
+    bobber_xy: tuple[int, int],
+) -> bool:
+    """Detect bright water-ripple rings around the floating bobber.
+
+    The bobber itself is excluded by the inner radius; only bright, low-saturation
+    pixels on water inside the surrounding annulus count toward the ripple score.
+    """
+    if (
+        bgr.ndim != 3
+        or bgr.size == 0
+        or water_mask is None
+        or water_mask.ndim != 2
+        or water_mask.size == 0
+    ):
+        return False
+    h, w = bgr.shape[:2]
+    wm = (
+        water_mask
+        if water_mask.shape[:2] == (h, w)
+        else cv2.resize(water_mask, (w, h), interpolation=cv2.INTER_NEAREST)
+    )
+    scale = float(h) / 720.0
+    rin = _RIPPLE_INNER_RADIUS_PX * scale
+    rout = _RIPPLE_OUTER_RADIUS_PX * scale
+    cx, cy = bobber_xy
+    x0 = max(0, int(math.floor(cx - rout)))
+    x1 = min(w, int(math.ceil(cx + rout)) + 1)
+    y0 = max(0, int(math.floor(cy - rout)))
+    y1 = min(h, int(math.ceil(cy + rout)) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return False
+    roi = bgr[y0:y1, x0:x1]
+    wm_roi = wm[y0:y1, x0:x1] > 0
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    dist2 = (xx - cx) ** 2 + (yy - cy) ** 2
+    annulus = (dist2 >= rin * rin) & (dist2 <= rout * rout) & wm_roi
+    total = int(np.count_nonzero(annulus))
+    # A sliver of water or uniform glare is not evidence of a ripple.
+    if total < max(64, 0.4 * math.pi * (rout * rout - rin * rin)):
+        return False
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    s = hsv[:, :, 1]
+    v = hsv[:, :, 2]
+    white = (s <= _RIPPLE_WHITE_S_MAX) & (v >= _RIPPLE_WHITE_V_MIN) & annulus
+    count = int(np.count_nonzero(white))
+    return _RIPPLE_MIN_RATIO <= count / total < 0.75
 
 def shift_skip_zones(
     zones: list[SkipZone],

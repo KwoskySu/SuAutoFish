@@ -1,4 +1,4 @@
-# Local MaaPetit 0.2.6-beta.6 add-on, 2026-12-15. Modified for separate pond flick mode, AGPL-3.0-only.
+# Local MaaPetit 0.2.6-beta.6 add-on, 2026-12-16. Modified for separate pond flick mode, AGPL-3.0-only.
 """White-line 2D Pure Pursuit inland-lake auto-fishing state machine for 《星布谷地》(Petit Planet).
 
 Combines two high-cohesion subsystems without requiring inland water segmentation:
@@ -290,7 +290,7 @@ class _PondSessionTracker(FishingSessionTracker):
         if start:
             self._flushed_once = True
             self._last_flush_mono = wall_time.monotonic()
-            runtime.log("SuAutoFish 0.1.3 · 鱼塘巡逻已写入 Maa 统计。", detail=True)
+            runtime.log("SuAutoFish 0.1.4 · 鱼塘巡逻已写入 Maa 统计。", detail=True)
         else:
             runtime.log("鱼塘场次暂未写入统计，首次结算时会重试。", detail=True)
         return start
@@ -438,6 +438,8 @@ class _SessionCounters:
     aim_cancels: int = 0
     cancel_reasons: Counter[str] = field(default_factory=Counter)
     range_retry: Any | None = None
+    # Session-only geometric evidence. Never retain a frame or projected fish position.
+    bank_memory: dict[tuple[str,...],tuple[float,float,int]] = field(default_factory=dict)
     hud_recheck_false_stops: int = 0
     escaped: int = 0
     misses: int = 0
@@ -479,17 +481,19 @@ class _ShoreApproachResult:
     cum_dy: float
     hit_airwall: bool
     settled_seg: InlandSegResult | None = None
+    verified_wall: bool = False
+    quick_wall: bool = False
 
 
-def _measure_ground_shift_px(prev_frame: Frame, cur_frame: Frame) -> tuple[float, float]:
+def _observe_ground_shift(prev_frame: Frame, cur_frame: Frame) -> tuple[float, float, float]:
     """Measure signed world shift `(dx, dy)` in 1280×720 px via phase correlation (excluding HUD & player)."""
     if prev_frame.ndim < 2 or cur_frame.ndim < 2 or prev_frame.shape[:2] != cur_frame.shape[:2]:
-        return (0.0, 0.0)
+        return (0.0, 0.0, 0.0)
     h, w = prev_frame.shape[:2]
     y0, y1 = int(round(h * 120.0 / 720.0)), int(round(h * 600.0 / 720.0))
     x0, x1 = int(round(w * 200.0 / 1280.0)), int(round(w * 1080.0 / 1280.0))
     if y1 <= y0 + 20 or x1 <= x0 + 20:
-        return (0.0, 0.0)
+        return (0.0, 0.0, 0.0)
 
     def _prep(img: Frame) -> npt.NDArray[np.float32]:
         crop = img[y0:y1, x0:x1]
@@ -505,10 +509,52 @@ def _measure_ground_shift_px(prev_frame: Frame, cur_frame: Frame) -> tuple[float
     win = cv2.createHanningWindow((440, 240), cv2.CV_32F)
     (sx, sy), response = cv2.phaseCorrelate(p1, p2, window=win)
     if not (math.isfinite(sx) and math.isfinite(sy)) or response < 0.05:
-        return (0.0, 0.0)
+        return (0.0, 0.0, 0.0)
     scale_x = float(x1 - x0) / 440.0 * (1280.0 / max(1, w))
     scale_y = float(y1 - y0) / 240.0 * (720.0 / max(1, h))
-    return (float(sx) * scale_x, float(sy) * scale_y)
+    return (float(sx) * scale_x, float(sy) * scale_y, float(response))
+
+
+def _measure_ground_shift_px(prev_frame: Frame, cur_frame: Frame) -> tuple[float,float]:
+    return _observe_ground_shift(prev_frame,cur_frame)[:2]
+
+
+def _stationary_pair(before,after):
+    """A frozen image or an unreliable phase match never proves contact with a bank."""
+    if after is None or before.shape!=after.shape or before.ndim!=3:
+        return None
+    dx,dy,confidence=_observe_ground_shift(before,after)
+    if not math.isfinite(confidence) or confidence<.21 or math.hypot(dx,dy)>5.5:
+        return None
+    # Check the moving scene outside the static bars. A recycled capture is undecidable.
+    if _boost._fingerprint(before)==_boost._fingerprint(after):
+        return None
+    return dx,dy
+
+
+def _eligible_wall(fish,water,shore,keys):
+    if (fish.is_gold or keys not in (("left",),("right",)) or shore is None
+            or not 42.<=shore<=178. or abs(fish.cx-640.)<123.
+            or not 256.<=fish.cy<=664. or fish.dist_to_player>480.
+            or water is None or water.shape!=(720,1280)
+            or is_fish_separated_by_land_barrier(fish,water)):
+        return False
+    x,y=int(round(fish.cx)),int(round(fish.cy))
+    return 7<=x<1273 and bool(water[y,x]) and cv2.countNonZero(water[y-6:y+7,x-6:x+7])>=150
+
+
+def _recent_wall(memory,keys,shore,now):
+    previous=memory.get(keys)
+    if previous is None:return 0
+    at,old,streak=previous
+    if not 0<=now-at<=58 or abs(shore-old)>21.:
+        return 0
+    return streak
+
+
+def _fresh_delay(budget,started,minimum):
+    """An inference done after capture is part of the wait for the next frame."""
+    return max(minimum,budget-min(budget,max(0.,task_time.monotonic()-started)))
 
 
 def _hold_keys_pulse(adapter: ForegroundInput, keys: tuple[str, ...], duration_s: float) -> None:
@@ -607,6 +653,8 @@ def _approach_shore_airwall(
     water_mask: Frame | None = None,
     segment_frame: Callable[[Frame], InlandSegResult | None] | None = None,
     fast: bool = False,
+    bank_memory: dict | None = None,
+    timings=None,
 ) -> _ShoreApproachResult:
     """Walk toward the fish/water until bumped against the shoreline air-wall, then reacquire the fish."""
     init_shore_dist = _measure_shore_distance_px((target.cx, target.cy), water_mask)
@@ -617,6 +665,12 @@ def _approach_shore_airwall(
         return _ShoreApproachResult(target, frame, (), 0, 0.0, 0.0, False)
 
     keys = _choose_shore_approach_keys(target, water_mask=water_mask)
+    learn=bool(fast and bank_memory is not None and segment_frame is not None
+               and _eligible_wall(target,water_mask,init_shore_dist,keys))
+    streak=_recent_wall(bank_memory,keys,init_shore_dist,task_time.monotonic()) if learn else 0
+    quick=bool(learn and streak>=2)
+    stable_pairs=0
+    settled_fast=False
     prev_frame = frame
     exp_x, exp_y = float(target.cx), float(target.cy)
     cum_dx = 0.0
@@ -631,12 +685,24 @@ def _approach_shore_airwall(
         dur = SHORE_APPROACH_FIRST_PULSE_S if pulse_idx == 0 else SHORE_APPROACH_PULSE_S
         if fast and pulse_idx==0 and init_shore_dist is not None and 45.<init_shore_dist<=85.:
             dur=.19 if init_shore_dist<=65. else .255
+        if quick and pulse_idx==0:
+            dur=min(dur,.20)
+        # Camera backends may write the next capture into the previous buffer.
+        prior=prev_frame.copy() if fast else prev_frame
         _hold_keys_pulse(adapter, keys, dur)
         runtime.sleep(SHORE_APPROACH_SETTLE_S)
+        if runtime.stopped:
+            return _ShoreApproachResult(None,prev_frame,keys,moved_pulses,cum_dx,cum_dy,hit_airwall)
         cur_frame = runtime.capture()
         if cur_frame is None:
             break
-        sdx, sdy = _measure_ground_shift_px(prev_frame, cur_frame)
+        stationary=_stationary_pair(prior,cur_frame) if learn else None
+        if stationary is not None:
+            stable_pairs+=1
+            sdx,sdy=stationary
+        else:
+            stable_pairs=0
+            sdx,sdy=_measure_ground_shift_px(prior,cur_frame)
         step_dist = math.hypot(sdx, sdy)
         prev_frame = cur_frame
         cum_dx += sdx
@@ -645,6 +711,35 @@ def _approach_shore_airwall(
         exp_y += sdy
         if step_dist < SHORE_AIRWALL_STALL_PX:
             stall_streak += 1
+            if quick and pulse_idx==0 and stationary is not None:
+                # Two preceding contacts *plus* two fresh observations now. Never
+                # shorten a moving or unconfirmed approach, and never reuse a release.
+                saved=cur_frame.copy()
+                runtime.sleep(.056)
+                if runtime.stopped:
+                    return _ShoreApproachResult(None,cur_frame,keys,moved_pulses,cum_dx,cum_dy,False)
+                check=runtime.capture()
+                delta=_stationary_pair(saved,check)
+                if delta is not None:
+                    current_seg=segment_frame(check)
+                    mask=current_seg.water_mask if current_seg is not None and current_seg.water_px>=10000 else None
+                    edge=_measure_shore_distance_px((exp_x+delta[0],exp_y+delta[1]),mask)
+                    same=(edge is not None and abs(edge-init_shore_dist)<=12.
+                          and _eligible_wall(target,mask,edge,keys))
+                    if same and not runtime.stopped:
+                        cum_dx+=delta[0];cum_dy+=delta[1]
+                        exp_x+=delta[0];exp_y+=delta[1]
+                        prev_frame=check
+                        stable_pairs+=1
+                        hit_airwall=settled_fast=True
+                        if timings is not None:timings.n['quick_wall']+=1
+                        runtime.log("靠岸快判：两帧确认仍在岸边，省去第二次试探。",detail=True)
+                        break
+                # Restore an independent reference before proceeding normally.
+                prev_frame=saved
+                quick=False
+                stable_pairs=0
+                if timings is not None:timings.n['wall_fallback']+=1
             at_water_edge = False
             if moved_pulses >= 1 and segment_frame is not None:
                 seg_now = segment_frame(cur_frame)
@@ -677,10 +772,13 @@ def _approach_shore_airwall(
             break
 
     if moved_pulses > 0 or hit_airwall:
-        runtime.sleep(.055 if fast and moved_pulses and step_dist>=15. else .08)
-        settled = runtime.capture()
-        if settled is not None:
-            prev_frame = settled
+        if not settled_fast:
+            runtime.sleep(.055 if fast and moved_pulses and step_dist>=15. else .08)
+            if runtime.stopped:
+                return _ShoreApproachResult(None,prev_frame,keys,moved_pulses,cum_dx,cum_dy,hit_airwall)
+            settled = runtime.capture()
+            if settled is not None:
+                prev_frame = settled
         if cum_dx != 0.0 or cum_dy != 0.0:
             skip_zones[:] = shift_skip_zones(
                 skip_zones, shift_dx=cum_dx, shift_dy=cum_dy, now=task_time.monotonic()
@@ -692,7 +790,7 @@ def _approach_shore_airwall(
     pair_owner=getattr(detect_fish,"__self__",None)
     if fast and isinstance(pair_owner,_boost.PondModels):
         # A fresh, settled capture already supplies the water mask for this exact frame.
-        settled_seg,observations=pair_owner.scan(prev_frame,refine=False,min_water=2500)
+        settled_seg,observations=pair_owner.scan(prev_frame,refine=False,water_only=True,min_water=2500)
     else:
         observations=detect_fish(prev_frame)
     fishes = filter_castable_inland_fishes(
@@ -713,7 +811,15 @@ def _approach_shore_airwall(
         if fast:
             ready = _boost.ready_rank(ready, target_quality, previous_x=target.cx)
         matched = ready[0] if ready else fishes[0]
-    return _ShoreApproachResult(matched, prev_frame, keys, moved_pulses, cum_dx, cum_dy, hit_airwall,settled_seg)
+    verified=bool(learn and stable_pairs>=2 and hit_airwall and not moved_pulses
+                  and math.hypot(cum_dx,cum_dy)<=7. and not runtime.stopped)
+    if bank_memory is not None:
+        if verified and matched is not None:
+            bank_memory[keys]=(task_time.monotonic(),init_shore_dist,min(3,streak+1))
+        else:
+            bank_memory.pop(keys,None)
+    return _ShoreApproachResult(matched,prev_frame,keys,moved_pulses,cum_dx,cum_dy,
+                                hit_airwall,settled_seg,verified,settled_fast)
 
 
 def _return_to_white_line(
@@ -1316,6 +1422,7 @@ def _reconfirm_after_brake(
             detect_fish(im), target_quality=target_quality, skip_zones=skip_zones,
             now=task_time.monotonic(),
         )
+    first_scan=task_time.monotonic()
     seen=clean(current)
     if runtime.stopped:
         return None
@@ -1334,7 +1441,7 @@ def _reconfirm_after_brake(
             return (found,current)
     # Blur, occlusion by trails and detector dropouts are common during braking.
     # Allow a *single* extra frame. A new fish needs to be visible in both stationary frames.
-    runtime.sleep(.095)
+    runtime.sleep(_fresh_delay(.095,first_scan,.046))
     if runtime.stopped:
         return None
     last=runtime.capture()
@@ -1413,9 +1520,13 @@ def _confirm_inland_fish(
     target_quality: str,
     skip_zones: list[SkipZone],
     stationary: bool = False,
+    observed_at: float | None = None,
 ) -> tuple[FishShadow, Frame] | None:
     """Confirm a candidate fish shadow on a second settled frame without turning the camera."""
-    runtime.sleep(.075 if stationary else FISH_CONFIRM_SETTLE_S)
+    delay=.075 if stationary else FISH_CONFIRM_SETTLE_S
+    if stationary and observed_at is not None:
+        delay=_fresh_delay(delay,observed_at,.036)
+    runtime.sleep(delay)
     if runtime.stopped:
         return None
     frame2 = runtime.capture()
@@ -2609,6 +2720,8 @@ def _run_confirmed_school_session(
             water_mask=water_mask,
             segment_frame=segment_frame,
             fast=fast,
+            bank_memory=counters.bank_memory if fast and not retrying_range else None,
+            timings=counters.timings,
         )
         if fast and approach_res.keys:
             counters.timings.add("bank", started_bank)
@@ -2640,8 +2753,17 @@ def _run_confirmed_school_session(
                 localized=0<=px<post_water.shape[1] and 0<=py<post_water.shape[0] and bool(post_water[int(py),int(px)])
                 if localized:
                     skip_zones.append((px,py,task_time.monotonic()+2.0))
+            if fast and approach_res.keys:
+                counters.bank_memory.pop(approach_res.keys,None)
+            stationary_loss=bool(fast and approach_res.target is None and getattr(approach_res,"verified_wall",False)
+                and not initial_target.is_gold and post_water is not None and np.count_nonzero(post_water)>=10000)
+            if stationary_loss:
+                x=int(initial_target.cx+approach_res.cum_dx);y=int(initial_target.cy+approach_res.cum_dy)
+                stationary_loss=bool(0<=x<post_water.shape[1] and 0<=y<post_water.shape[0] and post_water[y,x])
+                if stationary_loss:
+                    skip_zones.append((float(x),float(y),task_time.monotonic()+1.35))
             returned=return_to_route(approach_res)
-            quick=localized and returned and not runtime.stopped
+            quick=((localized and returned) or stationary_loss) and not runtime.stopped
             if quick:
                 counters.timings.n['localized_skip']+=1
             return ("continue", task_time.monotonic() + (.32 if quick else 1.2))
@@ -2687,6 +2809,8 @@ def _run_confirmed_school_session(
             allow_route_retry=fast and not chained and not cancel_switches and not retrying_range,
         )
         retrying_range=False
+        if outcome.status!="caught" and approach_res is not None:
+            counters.bank_memory.pop(approach_res.keys,None)
         if outcome.status=="retry_route":
             if runtime.stopped:
                 return ("stopped",next_skip_until)
@@ -2769,10 +2893,11 @@ def _run_confirmed_school_session(
         after_cap = runtime.capture()
         if after_cap is None:
             break
+        decision_start=task_time.monotonic()
         owner=getattr(detect_fish,"__self__",None)
         after_fishes=None
         if fast and isinstance(owner,_boost.PondModels) and owner.parallel:
-            after_seg,after_fishes=owner.scan(after_cap,refine=False,for_escape=True)
+            after_seg,after_fishes=owner.scan(after_cap,refine=False,for_escape=True,water_only=True)
             counters.timings.n["chain_parallel"]+=1
         else:
             after_seg = segment_frame(after_cap)
@@ -2798,9 +2923,13 @@ def _run_confirmed_school_session(
             target_quality=target_quality,
             skip_zones=skip_zones,
             stationary=fast,
+            observed_at=decision_start if fast else None,
         )
         if next_confirmed is None:
             break
+        if fast:
+            counters.timings.n["chain_ready"]+=1
+            counters.timings.n["chain_ready_ms"]+=int(1000*(task_time.monotonic()-decision_start))
         cur_target, cur_frame = next_confirmed
 
     if approach_res is not None:
@@ -2894,6 +3023,8 @@ def run_inland_lake_fishing(
         return inland_seg.segment(img) if inland_seg is not None else None
 
     def _segment_water_only(img: Frame) -> InlandSegResult | None:
+        if fast and isinstance(inland_seg,_boost.PondModels):
+            return inland_seg.water(img)
         return inland_seg.segment(img, refine_white_line_cv=False) if inland_seg is not None else None
 
     patrol_ref: list[_ContinuousLinePatrol] = []
@@ -2990,7 +3121,7 @@ def run_inland_lake_fishing(
                 "cast_strategy": "pond_flick_plus" if fast else cast_strategy.key,
                 "route_end_mode": route_end_mode,
                 "patrol_profile": "line_contour_2d",
-                **({"pond_build": _boost.BUILD, "su_auto_fish": "SuAutoFish 0.1.3"} if fast else {}),
+                **({"pond_build": _boost.BUILD, "su_auto_fish": "SuAutoFish 0.1.4"} if fast else {}),
                 "maa_task_id": maa_task_id,
             },
             clock=active_clock(),
@@ -3241,7 +3372,7 @@ def run_inland_lake_fishing(
                     def _detect_stopped(img):
                         nonlocal settled_water
                         if getattr(models,"parallel",False) is True:
-                            fresh,hits=models.scan(img,refine=False,scout=True,min_water=2500)
+                            fresh,hits=models.scan(img,refine=False,scout=True,min_water=2500,water_only=True)
                             settled_water=fresh.water_mask if fresh is not None and fresh.water_px>=2500 else None
                             return hits
                         fresh=_segment_water_only(img)
@@ -3379,6 +3510,7 @@ def run_inland_lake_fishing(
                 skip_zones = shift_skip_zones(skip_zones, shift_dx=patrol.last_side_px,
                                               shift_dy=fwd_px, now=task_time.monotonic())
             elif step_status == "turned_around":
+                counters.bank_memory.clear()
                 counters.range_retry=None
                 skip_zones.clear()
                 skip_fish_until = 0.0
@@ -3512,6 +3644,9 @@ def run_inland_lake_fishing(
                         f"沿线补抛 {n['range_retry']} 次，就近改选 {n['range_switch']} 次，"
                         f"局部避让 {n['localized_skip']} 次，靠岸复用同帧分割 {n['bank_seg_saved']} 次，"
                         f"界面复核恢复 {counters.hud_recheck_false_stops} 次。",detail=True,after_stop=True)
+            runtime.log(f"塘线快判 · 靠岸快判 {n['quick_wall']} 次，恢复常规试探 {n['wall_fallback']} 次，"
+                        f"连钓确认 {n['chain_ready']} 次，平均 {n['chain_ready_ms']/max(1,n['chain_ready']):.0f} 毫秒，"
+                        f"水面单独计算 {getattr(models,'water_only_count',0)} 次。",detail=True,after_stop=True)
             if counters.cancel_reasons:
                 reasons="，".join(f"{key} {count} 次" for key,count in counters.cancel_reasons.most_common())
                 runtime.log("取消瞄准原因 · "+reasons,detail=True,after_stop=True)

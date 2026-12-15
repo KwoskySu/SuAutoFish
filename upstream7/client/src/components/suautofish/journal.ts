@@ -1,5 +1,5 @@
 import type { LogEntry } from '@/stores/types';
-import { clockText, displayTime, PRODUCT } from './flow';
+import { clockText, displayTime, PRODUCT, versionFromBuild } from './flow';
 
 export type Row = {timestamp: number; message: string; type?: LogEntry['type']};
 export interface Snapshot {
@@ -47,6 +47,9 @@ export function describe(row: Row):Entry | null {
   if(/检测到咬钩|咬钩图标.+自动收线/.test(m))return make('hook','鱼儿咬钩，开始收线',n);
   if(/鱼塘自动钓鱼(已停止|完成|结束)|钓鱼任务已(结束|停止)/.test(m))return make('end','本次巡塘已结束',firstHit(m,/(共抛竿[^。]+)/));
   if(/鱼塘账本/.test(m))return make(/默认账本/.test(m)?'alert':'start',m.includes('默认账本')?'当前使用默认账本':'已确认本局账号','渔获记录');
+  if(m.startsWith('塘线快判'))return make('stats','靠岸与复核耗时',m.split('·').slice(1).join('·').trim(),true);
+  if(m.startsWith('靠岸快判'))return make('scan','岸边位置已确认','直接复核目标',true);
+  if(m.startsWith('塘线复核 ·'))return make('stats','本局目标复核',m.split('·').slice(1).join('·').trim(),true);
   if(m.startsWith('塘线诊断')) {
     const a=firstHit(m,/巡查\s*(\d+)/), b=firstHit(m,/检出鱼影\s*(\d+)/);
     return make('stats','巡塘识别数据',a+' 帧 · '+b+' 次鱼影检出',true);
@@ -110,7 +113,7 @@ export function recap(s:Snapshot):Entry[] {
   function row(id:string,kind:Kind,title:string,caption:string,at=0) {
     cards.push({id:'recap-'+id,at,title,caption,kind,raw:[title,caption].filter(Boolean).join(' · ')});
   }
-  row('start','start','开启鱼塘巡逻',s.pond_build==='塘线 1.2.2'?'SuAutoFish 0.1.2':PRODUCT,start);
+  row('start','start','开启鱼塘巡逻',versionFromBuild(s.pond_build),start);
   row('move','move',s.pond_diag_steps!=null?'沿线斜走 '+s.pond_diag_steps+' 次':'沿白线巡塘','用时 '+clockText(s.duration_secs));
   row('end','catch','钓获 '+s.catches+' 条鱼',s.casts+' 次抛竿'+(s.last_fish?' · 最后一条 '+s.last_fish:''),end);
   const best=s.fish?.[0];

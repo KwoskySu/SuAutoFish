@@ -72,6 +72,8 @@ describe('Maa statistics integration',()=>{
     const c={...a,id:'c',session_id:'c',meta:{cast_strategy:'flick_cast'}};
     const d={...b,id:'d',session_id:'d',mode:'coastal'};
     expect(sessionLabel(a)).toBe('SuAutoFish 0.1.2');
+    expect(sessionLabel({...a,meta:{...a.meta,su_auto_fish:'SuAutoFish 0.1.4'}})).toBe('SuAutoFish 0.1.4');
+    expect(recap({...session,pond_build:'塘线 1.2.4'})[0].caption).toBe('SuAutoFish 0.1.4');
     expect(sessionLabel({...a,meta:{...a.meta,su_auto_fish:'SuAutoFish 0.1.3'}})).toBe('SuAutoFish 0.1.3');
     expect(recap({...session,pond_build:'塘线 1.2.3'})[0].caption).toBe('SuAutoFish 0.1.3');
     expect(sessionLabel(b)).toContain('塘线历史');

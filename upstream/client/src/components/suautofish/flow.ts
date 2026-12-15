@@ -1,7 +1,7 @@
 import type { Instance, OptionValue, SelectedTask } from '@/types/interface';
 import { isTaskSelectedForRun } from '@/utils/taskRunFilter';
 
-export const PRODUCT = 'SuAutoFish 0.1.3';
+export const PRODUCT = 'SuAutoFish 0.1.4';
 export const STRATEGY = 'pond_flick_plus';
 export const PRESET = 'PondFlickPlus';
 export const opt = (key: string) => 'InlandLakeFishing_' + key;
@@ -72,14 +72,18 @@ export function displayTime(stamp: number) {
 }
 
 
-export const versions:Record<string,string>={v013:'0.1.3',v012:'0.1.2'};
+export const versions:Record<string,string>={v014:'0.1.4',v013:'0.1.3',v012:'0.1.2'};
 export function strategyVersion(options:Values) {
-  return selected(options,'PondVersion','v013')==='v012'?'v012':'v013';
+  const value=selected(options,'PondVersion','v014');
+  return value==='v013'||value==='v012'?value:'v014';
 }
-export const enhancedGpu=(options:Values)=>strategyVersion(options)==='v013'&&on(options,'PondPlusGpuOptimized');
+export const enhancedGpu=(options:Values)=>strategyVersion(options)!=='v012'&&on(options,'PondPlusGpuOptimized');
 export function changeGpu(key:string,value:boolean):Values {
   const next:Values={[opt(key)]:toggle(value)};
   if(key==='PondPlusGpuOptimized' && value) next[opt('PondPlusGpu')]=toggle(true);
   if(key==='PondPlusGpu' && !value) next[opt('PondPlusGpuOptimized')]=toggle(false);
   return next;
 }
+
+export const versionFromBuild=(build?:string) =>
+  build==='塘线 1.2.2'?'SuAutoFish 0.1.2':build==='塘线 1.2.3'?'SuAutoFish 0.1.3':PRODUCT;

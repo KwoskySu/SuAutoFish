@@ -19,4 +19,7 @@
 /support/
 /manager/Catalog.cs
 /strategy-only/out/
-
+/strategy-only/Catalog.cs
+/manager/res/*.baml
+/manager/res/*.cache
+/manager/res/*.g.resources
