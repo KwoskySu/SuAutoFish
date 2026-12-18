@@ -3,6 +3,8 @@
 **/target/
 **/__pycache__/
 **/.build/
+**/.venv/
+**/gen/schemas/
 *.exe
 *.dll
 *.pdb
@@ -14,6 +16,7 @@
 *.sqlite*
 *.pyc
 *.7z
+*.bak
 .env*
 /plugin/
 /support/

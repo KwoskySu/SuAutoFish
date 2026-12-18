@@ -14,7 +14,7 @@ try{
     New-Item -ItemType Directory -Path $support -Force|Out-Null
     New-Item -ItemType Directory -Path (Join-Path $root 'plugin') -Force|Out-Null
     $catalog=Get-Content -LiteralPath "$root\manager\compatibility.json" -Raw -Encoding UTF8|ConvertFrom-Json
-    foreach($number in 6,7){
+    foreach($number in 8){
         $key='beta'+$number
         $version=$catalog.$key.version
         $name='MaaPetit-v'+$version+'-win-x86_64.zip'
@@ -26,7 +26,7 @@ try{
             Assert-SuProcess 'pinned original download'
         }
         if((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $catalog.$key.archive_sha256){throw "Invalid archive $name"}
-        $source=if($number -eq 6){'upstream'}else{'upstream7'}
+        $source=if($number -eq 6){'upstream'}else{'upstream'+$number}
         $ui=Join-Path $root "$source\client"
         if(!$StrategyOnly -and !$UseBuiltDesktop){
             Push-Location -LiteralPath $ui
@@ -61,12 +61,12 @@ try{
     & "$root\strategy-only\build.ps1"
     Assert-SuProcess 'strategy build'
     if($StrategyOnly){
-        Get-FileHash -LiteralPath "$root\strategy-only\out\SuAutoFish-Strategy-0.1.4.exe" -Algorithm SHA256
+        Get-FileHash -LiteralPath "$root\strategy-only\out\SuAutoFish-Strategy-0.1.7.exe" -Algorithm SHA256
         return
     }
     & python.exe -B -X utf8 "$root\manager\bundle.py" --python312 $Python312
     Assert-SuProcess 'payload generation'
     & "$root\manager\build.ps1"
     Assert-SuProcess 'manager build'
-    Get-FileHash -LiteralPath "$root\plugin\SuAutoFish-0.1.4.exe","$root\strategy-only\out\SuAutoFish-Strategy-0.1.4.exe" -Algorithm SHA256
+    Get-FileHash -LiteralPath "$root\plugin\SuAutoFish-0.1.7.exe","$root\strategy-only\out\SuAutoFish-Strategy-0.1.7.exe" -Algorithm SHA256
 }finally{Pop-Location}

@@ -1,0 +1,1 @@
+- 0.1.5 Demeter 调整为进取连钓，保留 Cronus 和 Aphrodite 的节奏。继续支持优化 DirectML 与 CPU 回退。

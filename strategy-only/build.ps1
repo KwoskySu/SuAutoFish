@@ -1,7 +1,7 @@
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $src=Join-Path (Split-Path -Parent $PSScriptRoot) 'manager'
-$assembly=Join-Path $PSScriptRoot 'out\SuAutoFish-Strategy-0.1.4.exe'
+$assembly=Join-Path $PSScriptRoot 'out\SuAutoFish-Strategy-0.1.7.exe'
 New-Item -Path (Split-Path -Parent $assembly) -ItemType Directory -Force|Out-Null
 $fx=Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler=Get-ChildItem 'C:/Program Files/dotnet/sdk' -Directory|Sort-Object Name -Descending|ForEach-Object {Join-Path $_.FullName 'Roslyn\bincore\csc.dll'}|Where-Object {Test-Path -LiteralPath $_}|Select-Object -First 1

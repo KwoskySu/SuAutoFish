@@ -1,0 +1,2366 @@
+# Local MaaPetit 0.2.6-beta.6 add-on, 2026-12-16. Modified for separate pond flick mode, AGPL-3.0-only.
+"""Fish-pond flick mode only. No input hooks, background jobs or changes to the global profile."""
+from __future__ import annotations
+
+import math
+from functools import lru_cache
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for_futures
+import time as _perf
+from dataclasses import dataclass, field
+from collections import deque
+from contextvars import copy_context
+
+import cv2
+import numpy as np
+
+from maapetit.agent import ort_ctypes as ort
+from maapetit.agent.coastal_ai import FishDetectorAI
+from maapetit.agent.coastal_vision import CoastalAdaptiveTracker, PLAYER_SCREEN_CENTER
+from maapetit.agent.inland_ai import InlandSegmenterAI
+from maapetit.agent.pond_v015_vision import (
+    detect_inland_fish_shadows, INLAND_AI_CONF_FISH, INLAND_AI_ESCAPE_CONF_FISH,
+    INLAND_AI_CONF_GOLD, INLAND_WATER_MAX_DIST_PX,
+)
+from maapetit.agent.task_control import task_time
+
+BUILD = "塘线 1.2.5"
+# No component may retain a frame or a detection across captures. Some devices recycle the frame buffer.
+@lru_cache(maxsize=1)
+def _tables():
+    v = np.arange(256, dtype=np.float32)
+    b, g = v[:, None], v[None, :]
+    def u8(x):
+        return np.clip(x, 0.0, 255.0).astype(np.uint8)
+    return (
+        u8(v * 1.42 + 14.0),
+        u8(g * 1.45 + b * 0.25),
+        u8(g * 1.25 + b * 0.15),
+        u8(g * 0.72 + b * 0.15),
+    )
+
+@lru_cache(maxsize=1)
+def _warm_palette():
+    _,blue,green,_=_tables()
+    return cv2.merge((blue,green,np.zeros_like(blue)))
+
+def normalized_image(img, *, is_warm_sunset):
+    dark, blue, green, red = _tables()
+    if not is_warm_sunset:
+        return cv2.LUT(img, dark)
+    # Pack exact integer coordinates for the original 256x256 float32 tables.
+    # B is the high axis for both lookups. No pixel interpolation or stale frames.
+    if (np.little_endian and img.dtype==np.uint8 and img.ndim==3 and img.shape[2]==3
+            and 0<min(img.shape[:2]) and max(img.shape[:2])<32767):
+        coords=np.empty((*img.shape[:2],2),np.int16)
+        xy=coords.view(np.uint8).reshape(*img.shape[:2],4)
+        cv2.mixChannels([img],[xy],[1,0,-1,1,0,2,-1,3])
+        dst=cv2.remap(_warm_palette(),coords,None,cv2.INTER_NEAREST)
+        cv2.mixChannels([img],[xy],[2,0])
+        cv2.insertChannel(cv2.remap(red,coords,None,cv2.INTER_NEAREST),dst,2)
+        return dst
+    # Construct 16-bit (B,G) and (B,R) offsets. The table reproduces the original
+    # float32 multiply/clip/truncate including rounding at exact integer boundaries.
+    b, g, r = cv2.split(img)
+    hi = b.astype(np.uint16) << 8
+    bg = hi | g
+    return cv2.merge((blue.ravel()[bg], green.ravel()[bg], red.ravel()[hi | r]))
+
+def _inside(img, hit):
+    return (min(img.shape[0]-1,max(0,int(round(hit.cy)))),
+            min(img.shape[1]-1,max(0,int(round(hit.cx)))))
+
+def near_water(hits, water, limit):
+    """The native NMS is unchanged. Only test shoreline distance at surviving centers."""
+    if water is None or limit is None or not hits:
+        return hits
+    if not np.any(water):
+        return []
+    out = []
+    # DIST_L2 / mask 3 steps cost >= .95. Include an extra border and never
+    # infer distance by rounding the returned chamfer transform to integers.
+    radius = math.ceil(limit / .90) + 2
+    for point in hits:
+        y,x = _inside(water,point)
+        if water[y,x]:
+            out.append(point)
+            continue
+        y0=max(0,y-radius)
+        x0=max(0,x-radius)
+        roi=water[y0:y+radius+1,x0:x+radius+1]
+        if not np.any(roi):
+            continue
+        dist=cv2.distanceTransform((roi==0).astype(np.uint8)*255,cv2.DIST_L2,3)
+        if float(dist[y-y0,x-x0])<=float(limit):
+            out.append(point)
+    return out
+
+def _backend(m):
+    net = getattr(m, "_net", None)
+    return getattr(net, "backend_device", getattr(m,"backend","unavailable"))
+
+@dataclass(frozen=True)
+class WaterObservation:
+    """Only for callers that consume the water channel. Never used by steering."""
+    water_mask: np.ndarray
+    water_px: int
+
+def _water_forward(model,frame):
+    """Same native weights, crop, softmax and 0.50 threshold. Omit soil and line postprocessing."""
+    if type(model) is not InlandSegmenterAI or getattr(model,"_net",None) is None or frame.size==0:
+        return model.segment(frame,refine_white_line_cv=False)
+    from maapetit.agent.inland_ai import _infer_net
+    dims=(model.input_w,model.input_h)
+    small=cv2.resize(frame,dims,interpolation=cv2.INTER_AREA)
+    blob=cv2.dnn.blobFromImage(small,1./255.,dims,swapRB=True,crop=False)
+    with model._lock:
+        if model._net is None:
+            return None
+        output=_infer_net(model._net,blob)
+    logits=output[0] if output.ndim==4 else output
+    if logits.ndim!=3 or logits.shape[0] not in (3,4):
+        return model.segment(frame,refine_white_line_cv=False)
+    # Subtract into independent storage. The ONNX result may belong to the runtime.
+    ex=logits-np.max(logits,axis=0,keepdims=True)
+    np.exp(ex,out=ex)
+    water=((ex[2]/np.sum(ex,axis=0))>=.50).astype(np.uint8)*255
+    water=cv2.morphologyEx(water,cv2.MORPH_OPEN,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(3,3)))
+    water=cv2.resize(water,(frame.shape[1],frame.shape[0]),interpolation=cv2.INTER_NEAREST)
+    return WaterObservation(water,int(cv2.countNonZero(water)))
+
+class PondModels:
+    """Own only the two models used here. Do not change an agent-wide singleton or the user's GPU setting."""
+    def __init__(self, log, *, optimized_gpu=False, line_model="v6"):
+        self._log=log
+        self.seg=None
+        self.fish=None
+        self.retries=0
+        self._pool=None
+        self.line_model=line_model
+        self.pair_count=0
+        self.water_only_count=0
+        self.pair_seconds=0.
+        self._build()
+        if optimized_gpu:
+            devices=[_backend(m) for m in (self.seg,self.fish)]
+            if all(d.startswith("dml:") for d in devices):
+                try:
+                    self._pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="PondFish")
+                    self._log("优化显卡加速已启用 · 同一画面并行识别水面和鱼影。",detail=False)
+                except (RuntimeError, OSError, MemoryError):
+                    self._disable_pair()
+                    self._log("优化显卡加速准备失败，沿用常规识别。",detail=False)
+            else:
+                self._log("优化显卡加速未启用 · 当前模型未同时使用 DirectML，沿用常规识别。",detail=False)
+
+    def _build(self):
+        # The native per-task DirectML option selects ORT's device. A broken
+        # GPU execution can be retried once via the app's CPU OpenCV backend.
+        use_ort = self.retries == 0
+        try:
+            if self.line_model == "v4":
+                from maapetit.agent import inland_ai as _inland
+                spec = getattr(_inland, "_INLAND_LINE_MODEL_SPECS", {}).get("v4")
+            else:
+                spec = None
+            if spec is not None:
+                self.seg = InlandSegmenterAI(spec[0],input_w=spec[1],input_h=spec[2],prefer_ort=use_ort)
+                if not self.seg.ready:
+                    self.seg.close()
+                    self._log("白线 v4 模型不可用，改用默认 v6。", detail=False)
+                    self.line_model="v6"
+                    self.seg=InlandSegmenterAI(prefer_ort=use_ort)
+            else:
+                self.line_model="v6"
+                self.seg = InlandSegmenterAI(prefer_ort=use_ort)
+            self.fish = FishDetectorAI(prefer_ort=use_ort)
+            if not self.fish.ready or not self.seg.ready:
+                raise RuntimeError("pond detector unavailable")
+        except Exception:
+            self.close()
+            raise
+        self.backend = f"分割 {_backend(self.seg)} / 鱼影 {_backend(self.fish)}"
+
+    @property
+    def parallel(self):
+        return self._pool is not None
+
+    def _disable_pair(self):
+        pool,self._pool=self._pool,None
+        if pool is not None:
+            pool.shutdown(wait=True,cancel_futures=True)
+
+    def close(self):
+        self._disable_pair()
+        for model in (self.seg,self.fish):
+            if model is not None:
+                model.close()
+        self.seg=self.fish=None
+
+    def _fallback(self, err):
+        if self.retries or not any(_backend(m).startswith('dml') for m in (self.seg,self.fish)):
+            raise err
+        self.retries+=1
+        self.close()
+        self._build()
+        self._log(f"{BUILD} 显卡推理异常，已切回 CPU。",detail=True)
+
+    def segment(self,img, *,refine_white_line_cv=True):
+        try:
+            return self.seg.segment(img,refine_white_line_cv=refine_white_line_cv)
+        except (ort.OrtCtypesError,RuntimeError,OSError,cv2.error) as e:
+            self._fallback(e)
+            return self.seg.segment(img,refine_white_line_cv=refine_white_line_cv)
+
+    def detect(self,img,**kw):
+        # FishDetectorAI does not consult the water mask until after class/box NMS.
+        wm=kw.pop('water_mask',None)
+        limit=kw.pop('max_water_dist_px',None)
+        try:
+            hits=self.fish.detect(img,**kw)
+        except (ort.OrtCtypesError,RuntimeError,OSError,cv2.error) as e:
+            self._fallback(e)
+            hits=self.fish.detect(img,**kw)
+        return near_water(hits,wm,limit)
+
+    def rescue_shadow(self,img,wm):
+        # Recheck only while a confirmed cast is active. These hits can extend
+        # a wait but cannot initiate a cast, alter quality or count a catch.
+        return detect_inland_fish_shadows(
+            img,water_mask=wm,use_inland_seg=False,pond_model=self,
+            conf_fish=.16,conf_gold=.26,mask_route_line=False,
+        )
+
+    @staticmethod
+    def filter_first_pass(raw,hud,water):
+        hits=[hit for hit in raw if not hud[_inside(hud,hit)]]
+        return near_water(hits,water,INLAND_WATER_MAX_DIST_PX if water is not None else None)
+
+    def water(self,img):
+        try:
+            result=_water_forward(self.seg,img)
+        except (AttributeError,ImportError,ValueError,TypeError):
+            return self.segment(img,refine_white_line_cv=False)
+        except (ort.OrtCtypesError,RuntimeError,OSError,cv2.error) as err:
+            self._fallback(err)
+            return self.segment(img,refine_white_line_cv=False)
+        self.water_only_count+=1
+        return result
+
+    def scan(self,img,*,refine=True,scout=False,for_escape=False,min_water=2000,water_only=False):
+        """Own two different DML sessions. Finish both before touching any input, capture or fallback.
+        Only the original BGR pass can overlap the segmentation. Lighting normalization,
+        HUD, route, water, rarity and target selection always use this frame's actual results.
+        """
+        if water_only and refine:
+            raise ValueError("water-only results are not suitable for route planning")
+        raw=None
+        if self.parallel:
+            started=_perf.perf_counter()
+            threshold=INLAND_AI_ESCAPE_CONF_FISH if for_escape else (.235 if scout else INLAND_AI_CONF_FISH)
+            try:
+                future=self._pool.submit(copy_context().run,self.fish.detect,img,conf_fish=threshold,
+                    conf_gold=INLAND_AI_CONF_GOLD,min_y=65,max_y=int(img.shape[0]),
+                    player_xy=PLAYER_SCREEN_CENTER)
+                try:
+                    # Do not call water() here: its CPU fallback may close a busy model.
+                    if water_only:
+                        seg=_water_forward(self.seg,img)
+                        self.water_only_count+=1
+                    else:
+                        seg=self.seg.segment(img,refine_white_line_cv=refine)
+                finally:
+                    # No capture or model teardown may race a previous frame's GPU work.
+                    wait_for_futures((future,))
+                raw=future.result()
+            except (ort.OrtCtypesError, RuntimeError, OSError, ValueError, MemoryError, cv2.error) as err:
+                self._disable_pair()
+                self._log(f"优化显卡加速已回退（{type(err).__name__}），本帧重新串行识别。",detail=False)
+                # Existing per-model DML -> CPU fallback remains in effect on a second failure.
+                return self.scan(img,refine=refine,scout=scout,for_escape=for_escape,min_water=min_water,water_only=water_only)
+        else:
+            seg=self.water(img) if water_only else self.segment(img,refine_white_line_cv=refine)
+        water=seg.water_mask if seg is not None and seg.water_px>=min_water else None
+        if scout and water is None:
+            raw=None  # ordinary detector threshold and NMS when there is no trustworthy water
+        hits=self.shadows(img,water,for_escape=for_escape,mask_supplied=True,scout=scout,first_pass=raw)
+        if self.parallel:
+            self.pair_count+=1
+            self.pair_seconds+=_perf.perf_counter()-started
+        return seg,hits
+
+    def shadows(self,img,wm=None,*,for_escape=False,mask_supplied=False,scout=False,first_pass=None):
+        if wm is None and not mask_supplied:
+            if self.parallel:
+                return self.scan(img,refine=False,water_only=True,scout=scout,for_escape=for_escape,min_water=2500)[1]
+            seg=self.water(img)
+            wm=seg.water_mask if seg is not None and seg.water_px>=2500 else None
+        return detect_inland_fish_shadows(
+            img, water_mask=wm, use_inland_seg=False, pond_model=self,
+            conf_fish=INLAND_AI_ESCAPE_CONF_FISH if for_escape else (.235 if scout and wm is not None else INLAND_AI_CONF_FISH),
+            mask_route_line=not for_escape,first_pass=first_pass,
+        )
+
+    @staticmethod
+    def normalize(img,*,is_warm_sunset):
+        return normalized_image(img,is_warm_sunset=is_warm_sunset)
+
+def _cast_band(fish):
+    # Broad bands. No screen coordinates, images, identity or model data persist.
+    if fish.cy >= 550.:return "lower"
+    if fish.dist_to_player >= 440.:return "outer"
+    if fish.dist_to_player < 150.:return "close"
+    return "middle"
+
+
+class CastHistory:
+    """Soft ranking only. A reachable solitary fish always remains available."""
+    def __init__(self):
+        self.results=deque(maxlen=24)
+
+    def record(self,fish,outcome,now):
+        if fish.is_gold:return
+        if outcome.status=="cancelled":
+            if outcome.cancel_reason not in {"out_of_range","red_stall","no_reticle","on_target_miss","timeout"}:
+                return
+        elif outcome.status!="hit_cast":
+            return
+        self.results.append((now,_cast_band(fish),outcome.status=="cancelled"))
+
+    def weights(self,now):
+        # Refresh on demand. Two discoveries by themselves never blacklist a band.
+        while self.results and (now-self.results[0][0]>300 or now<self.results[0][0]):
+            self.results.popleft()
+        risk={}
+        for _,key,failed in self.results:
+            risk[key]=risk.get(key,0)+(2 if failed else -1)
+        return {k:min(110.,15.*v) for k,v in risk.items() if v>=4}
+
+
+def _cast_cost(f,previous_x=None):
+    dist=float(f.dist_to_player)
+    # The bottom and outer bands often need a full cancel pull. Prefer a
+    # comparable central shadow while retaining reachable isolated targets.
+    side=(previous_x is not None and (previous_x-640.)*(f.cx-640.)<0
+          and min(abs(previous_x-640.),abs(f.cx-640.))>105.)
+    penalty=max(0.,dist-365.)*1.35+max(0.,dist-450.)*2.5
+    penalty+=max(0.,f.cy-535.)*1.95+max(0.,f.cy-605.)*1.3
+    penalty+=max(0.,160.-dist)*2.25
+    if f.cy<345 and dist>255:
+        penalty+=min(68.,(345.-f.cy)*1.15)
+    if side:penalty+=135.
+    return dist-.85*float(f.cy)+penalty
+
+
+def ready_rank(fishes, policy, *,previous_x=None,history=None,timings=None):
+    """Keep every eligible fish. Prefer clear, in-reach fish and avoid unnecessary bank switches."""
+    choices=list(fishes)
+    if len(choices)<2:return choices
+    weights=history.weights(task_time.monotonic()) if history is not None else {}
+    def base(f):
+        tier=0 if policy=="gold_priority" and f.is_gold else 1
+        return tier,_cast_cost(f,previous_x),float(f.dist_to_player)
+    def key(f):
+        tier,cost,dist=base(f)
+        return tier,cost+(0. if f.is_gold else weights.get(_cast_band(f),0.)),dist
+    ranked=sorted(choices,key=key)
+    if weights and timings is not None and ranked[0] is not min(choices,key=base):
+        timings.n["history_pick"]+=1
+    return ranked
+
+
+def bank_choice(target,matched,fishes,policy,water,ready,*,timings=None):
+    """Rerank a high-risk match only against fresh, reachable same-bank alternatives."""
+    if matched is not None and (matched.is_gold or _cast_band(matched)=="middle"):
+        return matched
+    if target.is_gold or policy=="gold_only" or water is None or water.shape!=(720,1280):
+        return matched
+    if matched is None:return None
+    alternatives=[]
+    for fish in fishes:
+        if fish is matched or _cast_band(fish)!="middle" or not 265<=fish.cy<=540:
+            continue
+        if (fish.cx-640.)*(target.cx-640.)<=0 or fish.peak_contrast<40:
+            continue
+        if not ready(fish,water_mask=water):continue
+        x,y=int(round(fish.cx)),int(round(fish.cy))
+        if not 7<=x<1273 or cv2.countNonZero(water[y-6:y+7,x-6:x+7])<152:continue
+        if _cast_cost(fish, target.cx)+52<_cast_cost(matched,target.cx) or (policy=="gold_priority" and fish.is_gold):
+            alternatives.append(fish)
+    if not alternatives:return matched
+    if timings is not None:timings.n["bank_pick"]+=1
+    return ready_rank(alternatives,policy,previous_x=target.cx)[0]
+
+
+def slow_for_shadows(fishes,water,plan):
+    """Keep braking for reachable fish. Ignore only unreachable trailing shadows on a clear straight."""
+    if not fishes:return False
+    if (water is None or water.shape!=(720,1280) or not plan.found or plan.at_dead_end
+            or plan.reach_px<310 or plan.dist_to_line_px>42
+            or max(abs(plan.bearing_deg),abs(plan.preview_bearing_deg))>8):
+        return True
+    return any(f.is_gold or f.cy<486 or f.dist_to_player<=520 or abs(f.cx-640.)<370 for f in fishes)
+
+
+def edge_threshold(fish):
+    # Higher, lateral fish need more room to clear a recessed bank.
+    if abs(fish.cx-640.)>=125 and fish.cy<=355 and fish.dist_to_player>=180:
+        return 45.0
+    if fish.dist_to_player>=270 and fish.cy<410:
+        return 58.0
+    if fish.dist_to_player>=435:
+        return 66.0
+    return 90.0
+
+def aim_budget(fish):
+    if fish.is_gold:
+        return 4.5
+    if fish.cy>=430:
+        # The lower far band needs the original long camera-slew allowance.
+        return 4.0 if fish.dist_to_player>=400 else 2.75
+    if fish.cy<=290:
+        return 2.85
+    return 2.45 if fish.dist_to_player>=260 else 2.55
+
+def step_delay(plan, has_fish):
+    if not plan.found or plan.at_dead_end:
+        return .12
+    if not has_fish and max(abs(plan.bearing_deg),abs(plan.preview_bearing_deg))>16 and plan.reach_px>=150:
+        return .069
+    if has_fish or abs(plan.preview_bearing_deg)>16 or plan.reach_px<220:
+        return .078
+    return .115
+
+def straight_early(plan,streak,has_fish):
+    return (streak>=2 and plan.found and not plan.at_dead_end and not has_fish
+            and plan.reach_px>=310 and plan.dist_to_line_px<=45
+            and abs(plan.bearing_deg)<=6 and abs(plan.preview_bearing_deg)<=9)
+
+def cancel_delay(reason,base,streak):
+    # Never drop the spatial skip zone. A second consecutive failure restores full cooldown.
+    if streak>=2:
+        return base
+    return min(base,1.10 if reason in ("out_of_range","on_target_miss") else .90)
+
+@dataclass
+class PondRecast:
+    """One target, no inputs. Stop tracking after 1.6 s of forward travel or 4 s total."""
+    target: object
+    start_walk: float
+    started_at: float
+    def __post_init__(self):
+        self.start_distance=self.target.dist_to_player
+    def expired(self,walk,now):
+        return walk-self.start_walk>=1.6 or now-self.started_at>=4.
+    def observe(self,fishes,walk):
+        from maapetit.agent.coastal_vision import match_fish_shadow
+        candidate=match_fish_shadow(fishes,(self.target.cx,self.target.cy),max_distance=145.,is_gold=self.target.is_gold)
+        if candidate is None:
+            return None
+        self.target=candidate
+        return candidate if walk-self.start_walk>=.10 and self.start_distance-candidate.dist_to_player>=15. else None
+
+def start_range_retry(target,walk,now):
+    from maapetit.agent import coastal_vision
+    return getattr(coastal_vision,"RouteRecast",PondRecast)(target,walk,now)
+
+def rejoin_candidates(retry,visible,walk,now,water,quality,ready_fn):
+    """Follow beta.7's recast window. Prefer a near, open target over waiting on a lost one.
+    Returned candidates still need a new stopped-frame check and a fresh release check.
+    """
+    if retry.expired(walk,now):
+        return [],"expired"
+    closer=retry.observe(visible,walk)
+    if closer is not None:
+        return [closer],"original"
+    if (now-retry.started_at<.5 or walk-retry.start_walk<.16 or water is None
+            or retry.target.is_gold or quality=="gold_only"):
+        return [],"tracking"
+    alternatives=[]
+    for fish in visible:
+        if (fish.dist_to_player>285 or math.hypot(fish.cx-retry.target.cx,fish.cy-retry.target.cy)<=145.
+                or not ready_fn(fish,water_mask=water)):
+            continue
+        y,x=_inside(water,fish)
+        if y<7 or x<7 or y+7>=water.shape[0] or x+7>=water.shape[1]:
+            continue
+        if np.count_nonzero(water[y-6:y+7,x-6:x+7])>=152:
+            alternatives.append(fish)
+    if alternatives:
+        return ready_rank(alternatives,quality),"switch"
+    return [],"tracking"
+
+class PondTracker(CoastalAdaptiveTracker):
+    """A blocked target may clip both axes. Never carry that calibration into the next school."""
+    def __init__(self):
+        super().__init__()
+        self.failures=0
+        self._before=None
+        self.history=CastHistory()
+
+    def begin_cast(self):
+        self._before=(self._reticle_gain,self._reticle_samples)
+
+    def finish_cast(self,outcome,target=None):
+        if target is not None:self.history.record(target,outcome,task_time.monotonic())
+        if outcome.status=='cancelled':
+            self.failures+=1
+            if self._before is not None and self._before[0] is not None and outcome.cancel_reason in (
+                'out_of_range','timeout','on_target_miss','no_reticle','red_stall'
+            ):
+                self._reticle_gain,self._reticle_samples=self._before
+                self._correction_gain.clear()
+        elif outcome.status=='hit_cast':
+            self.failures=0
+        self._before=None
+
+@dataclass
+class Measures:
+    seconds: Counter=field(default_factory=Counter)
+    n: Counter=field(default_factory=Counter)
+    def add(self,key,start):
+        self.seconds[key]+=max(0.0,task_time.monotonic()-start)
+        self.n[key]+=1
+    window_at: float | None = None
+    previous: tuple=(0,0,0,0,0)
+
+    def report_window(self,runtime,counters,now):
+        if self.window_at is None or now<self.window_at:
+            self.window_at=now
+            self.previous=(counters.casts,counters.catches,counters.aim_cancels,counters.escaped,counters.misses)
+            return
+        elapsed=now-self.window_at
+        if elapsed<1800 or runtime.stopped:return
+        totals=(counters.casts,counters.catches,counters.aim_cancels,counters.escaped,counters.misses)
+        casts,caught,cancels,away,misses=(max(0,x-y) for x,y in zip(totals,self.previous))
+        self.previous=totals
+        self.window_at=now
+        rate=f"{caught*100/casts:.1f}%" if casts else "—"
+        runtime.log(f"巡塘分段 · 近 {elapsed/60:.1f} 分钟钓获 {caught}/{casts} 条，"
+                    f"折合 {caught*3600/elapsed:.1f} 条/小时，成功率 {rate}，"
+                    f"取消 {cancels} 次，游离 {away} 次，空竿 {misses} 次。",detail=False)
+
+    def summary(self):
+        labels={'turn':'掉头','bank':'靠岸','back':'回线','aim':'命中瞄准','cancel':'取消瞄准','landing':'等咬钩及收线','miss':'空竿及游离'}
+        return '，'.join(f"{txt} {self.n[k]} 次/{self.seconds[k]:.1f}s" for k,txt in labels.items() if self.n[k])
+
+def grass_ribbon(img, wm):
+    """Last resort for a white stripe laid directly on grass near the pond.
+
+    Require a narrow continuous stripe, grass on *both* sides, a nearby pond on one side and
+    a trajectory intersecting the feet. Do not extrapolate paint past an unseen endpoint.
+    Only normalized 720p pond captures are eligible.
+    """
+    if img.shape!=(720,1280,3) or wm is None or wm.shape!=(720,1280):
+        return None
+    if cv2.countNonZero(wm)<12000:
+        return None
+    small=cv2.resize(img,(640,360),interpolation=cv2.INTER_AREA)
+    water=wm[::2,::2]>0
+    hsv=cv2.cvtColor(small,cv2.COLOR_BGR2HSV)
+    grass=cv2.inRange(hsv,(25,96,36),(86,255,255))>0
+    bright=cv2.inRange(hsv,(0,0,105),(179,72,255))
+    bright[:44]=0
+    bright[331:]=0
+    bright[:,:133]=0
+    bright[:,507:]=0
+    bright[142:231,298:346]=0
+    bright[water]=0
+    clean=cv2.morphologyEx(bright,cv2.MORPH_OPEN,np.ones((3,3),np.uint8))
+    n,labels,stats,_=cv2.connectedComponentsWithStats(clean,connectivity=8)
+    best=None
+    for k in range(1,n):
+        x,y,w,h,area=stats[k]
+        if h<66 or y+h<128 or y>118 or area<3*h or area>12*h:
+            continue
+        ys,xs=np.nonzero(labels==k)
+        b,a=np.polyfit(ys,xs,1)
+        if abs(b)>1.10 or abs(a+225*b-320)>43:
+            continue
+        err=xs-(a+b*ys)
+        if np.percentile(np.abs(err),94)>6.0 or np.std(err)>3.8:
+            continue
+        rows=np.arange(y,min(226,y+h),2)
+        xc=np.rint(a+b*rows).astype(int)
+        if len(rows)<33 or np.any((xc<100)|(xc>=540)):
+            continue
+        both=grass[rows,xc-13]&grass[rows,xc+13]
+        if np.mean(both)<.62:
+            continue
+        banks=max(np.mean(np.any(water[rows[:,None],xc[:,None]+s*np.arange(20,101,5)],axis=1)) for s in (-1,1))
+        if banks<.28:
+            continue
+        score=abs(a+225*b-320)+abs(b)*30
+        if best is None or score<best[0]:
+            best=(score,k,b,a)
+    if best is None:
+        return None
+    _,k,b,a=best
+    route=labels==k
+    # A rear fragment can corroborate the forward stripe, never create one by itself.
+    for j in range(1,n):
+        if j==k or stats[j,1]<224 or stats[j,3]<32:
+            continue
+        yy,xx=np.nonzero(labels==j)
+        if np.mean(np.abs(xx-(a+b*yy))<8)>.85:
+            route|=labels==j
+    return cv2.resize(route.astype(np.uint8)*255,(1280,720),interpolation=cv2.INTER_NEAREST)
+
+# Additional route checks for occluded white-line corners. No controller access here.
+from dataclasses import replace as _replace
+from maapetit.agent.tree_chopping_vision import build_player_sprite_mask
+from maapetit.agent.tree_chopping_line import detect_route_line
+
+def stripe_mask(img, segment):
+    """Confirm white paint between matching banks of soil or grass; keep both axes.
+    Returns observed pixels only. Do not draw hypothetical lines across a pond.
+    """
+    if img.shape != (720, 1280, 3) or segment is None or segment.water_px < 8000:
+        return None
+    wm = segment.water_mask
+    if wm is None or wm.shape != img.shape[:2]:
+        return None
+    small = cv2.resize(img, (640, 360), interpolation=cv2.INTER_AREA)
+    water = cv2.resize(wm, (640, 360), interpolation=cv2.INTER_NEAREST)
+    wet = cv2.dilate(water, np.ones((5, 5), np.uint8)) > 0
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    value = hsv[:, :, 2]
+    soil = cv2.inRange(hsv, (3, 65, 42), (28, 245, 248)) > 0
+    grass = cv2.inRange(hsv, (24, 92, 38), (87, 255, 255)) > 0
+    road = getattr(segment, "soil_mask", None)
+    if road is not None and road.shape == wm.shape:
+        soil |= cv2.resize(road, (640, 360), interpolation=cv2.INTER_NEAREST) > 0
+    grass &= ~wet
+    soil &= ~wet
+    light = (hsv[:,:,1] <= 78) & (value >= 96) & ~wet
+    light[:55] = False
+    light[328:] = False
+    light[:120,:158] = False
+    light[:,:58] = False
+    light[:,581:] = False
+    light[253:,535:] = False
+    light[282:,:139] = False
+    light[135:151,273:366] = False
+    light[build_player_sprite_mask(360, 640)>0] = False
+    if np.count_nonzero(light) < 100:
+        return None
+    both = np.zeros_like(light)
+    for axis in (0,1):
+        for radius in (9,14):
+            a = np.roll(soil, radius, axis)
+            b = np.roll(soil,-radius, axis)
+            g = np.roll(grass,radius,axis) & np.roll(grass,-radius,axis)
+            side = np.maximum(np.roll(value, radius, axis), np.roll(value,-radius,axis))
+            # A white bank reflection cannot be credited as road: both sides must be land.
+            both |= ((a & b) | g) & (cv2.subtract(value,side)>=16)
+    painted = ((light & both).astype(np.uint8)*255)
+    painted = cv2.morphologyEx(painted,cv2.MORPH_OPEN,np.ones((2,2),np.uint8))
+    painted = cv2.morphologyEx(painted,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+    painted[wet]=0
+    n,labels,stats,_=cv2.connectedComponentsWithStats(painted)
+    valid=np.zeros_like(painted)
+    for i in range(1,n):
+        x,y,w,h,area=map(int,stats[i])
+        span=max(w,h)
+        if span<29 or area < max(90,span*1.8) or area>22*(w+h):
+            continue
+        if x>393 or x+w<247 or y>284 or y+h<90:
+            continue
+        ys,xs=np.nonzero(labels==i)
+        if np.min((xs-320)**2+(ys-225)**2)>130**2:
+            continue
+        if np.mean(wet[ys,xs])>.03:
+            continue
+        valid[labels==i]=255
+    if not np.any(valid):
+        return None
+    return cv2.resize(valid,(1280,720), interpolation=cv2.INTER_NEAREST)
+
+# A lateral key is used only for the verified, dry part of a move. In particular
+# no key other than forward is allowed to survive a new capture or an OCR call.
+@dataclass(frozen=True)
+class DiagonalStride:
+    side: int
+    share: float
+    yaw_dx: int
+    angle: float
+
+
+def diagonal_stride(plan, segment, last_side=0, *, tick_s=.078, overhead_s=.045, counts=None):
+    """Join short staircase legs by a dry chord in the top-down 1280x720 view."""
+    if (segment is None or not plan.found or plan.at_dead_end or plan.reach_px < 150
+            or plan.dist_to_line_px > 105 or segment.water_px < 8000 or segment.white_line_px < 600):
+        return None
+    near = float(plan.bearing_deg)
+    far = float(plan.preview_bearing_deg)
+    side = 1 if near > 0 else -1
+    continuing = side == last_side
+    if not ((12 if continuing else 15) <= abs(near) <= 55 and 12 <= abs(far) <= 58
+            and near * far > 0 and abs(near-far) <= 17):
+        return None
+    angle = .56*abs(near) + .44*abs(far)
+    if not (14 if continuing else 16) <= angle <= 54:
+        return None
+    white, water = segment.white_line_mask, segment.water_mask
+    if white is None or water is None or white.shape != (720,1280) or water.shape != (720,1280):
+        return None
+    # Look for both the leading and trailing part of the diagonal. A single
+    # horizontal bar, a distant strip across the pond or a fork cannot vote.
+    ys,xs = np.nonzero(white[240:458:3,388:893:3])
+    dx = (3.*xs - 252.) * side
+    dy = (210. - 3.*ys) / .75
+    theta = math.radians(angle)
+    sn,cs = math.sin(theta),math.cos(theta)
+    along = dx*sn + dy*cs
+    cross = dx*cs - dy*sn
+    good = (dy>12) & (np.abs(cross)<53.)
+    close = good & (along>=61.) & (along<144.)
+    ahead = good & (along>=144.) & (along<=245.)
+    if np.count_nonzero(close)<8 or np.count_nonzero(ahead)<10:
+        return None
+    if np.count_nonzero((dy>36) & (dy<192) & (dx < -70) & (dx > -195)) > 38:
+        return None
+    # A true isolated right angle stays a camera turn. A staircase has useful
+    # forward displacement over the chord even where a short leg runs sideways.
+    if np.median(dy[ahead]) - np.median(dy[close]) < 21.:
+        return None
+    # Check the swept width of both the actual 45-degree key direction and
+    # the intended chord, well past the distance covered by a single pulse.
+    offsets = np.arange(-15.,16.,3.)[None,:]
+    for ux,uy,limit in ((.70710678,.70710678,76.),(sn,cs,120.)):
+        d = np.arange(9.,limit,3.)[:,None]
+        xx = np.rint(640 + side*(d*ux+offsets*uy)).astype(np.intp)
+        yy = np.rint(450 - .75*(d*uy-offsets*ux)).astype(np.intp)
+        if np.any(water[yy,xx]):
+            if counts is not None:
+                counts['diagonal_water'] += 1
+            return None
+    # Estimate a normalized vector for simultaneous forward/lateral input.
+    # W remains held during frame processing. Compensate with a small residual
+    # camera correction rather than applying both full steering commands.
+    tick = max(.03,min(.12,tick_s))
+    total = tick + max(.0,min(.085,overhead_s))
+    target = math.tan(min(theta*.68,math.pi/4))
+    share = max(.42,min(1.,target * total / ((.70710678+.29289322*target)*tick)))
+    if tick*(1.-share)<.014:
+        share = 1.
+    actual = math.degrees(math.atan2(tick*share*.70710678,total-tick*share*.29289322))
+    residual = angle - actual
+    # Keep turning gently towards the next stretch. Limit diagonal bursts so
+    # a long, straight continuation can promptly re-enable forward sprint.
+    yaw = int(round(min(92.,max(angle*1.70,residual*3.0))))
+    return DiagonalStride(side,share,side*yaw,angle)
+
+
+def bank_yaw(plan, segment, yaw_dx, counts):
+    """Delay an inside cut if the next leg sits beyond water but forward is dry."""
+    if (segment is None or segment.water_px<8000 or segment.white_line_px<600
+            or segment.water_mask is None or segment.water_mask.shape!=(720,1280)
+            or abs(yaw_dx)<30 or plan.bearing_deg*plan.preview_bearing_deg<=0
+            or not 10.<=abs(plan.bearing_deg)<=57. or plan.dist_to_line_px>110.):
+        return yaw_dx
+    # The near target can be on the next bank of a tight elbow. Only ease
+    # off the current yaw when forward travel is demonstrably still on land.
+    wet=segment.water_mask
+    side=1 if yaw_dx>0 else -1
+    angle=math.radians(min(58.,max(16.,abs(plan.bearing_deg))))
+    d=np.arange(15.,106.,5.)
+    def water_at(theta,shift):
+        ux,uy=math.sin(theta),math.cos(theta)
+        xs=np.rint(640+side*(d*ux+shift*uy)).astype(np.intp)
+        ys=np.rint(450-.75*(d*uy-shift*ux)).astype(np.intp)
+        return wet[ys,xs]>0
+    inside=water_at(angle,11.)
+    if np.count_nonzero(inside)<2:
+        return yaw_dx
+    if np.any(water_at(0.,0.)[:11]) or np.any(water_at(0.,-10.)[:11]):
+        return yaw_dx
+    counts['bank_hold']+=1
+    return 0 if np.count_nonzero(inside[:10])>=2 else int(round(.28*yaw_dx))
+
+
+def dry_heading_check(plan, segment):
+    """Is holding forward through the next capture unsafe even before the turn?"""
+    turn=plan.bearing_deg
+    if (not 13.<=abs(turn)<=50. or segment is None or segment.water_px<8000
+            or segment.white_line_px<600 or plan.reach_px<135. or plan.dist_to_line_px>110.):
+        return 0
+    wet=segment.water_mask
+    line=segment.white_line_mask
+    if wet is None or line is None or wet.shape!=(720,1280) or line.shape!=wet.shape:
+        return 0
+    # Check the next ~45 ground pixels in front. Never try to infer the
+    # correct turn from water alone. Require a painted, reachable direction.
+    if np.count_nonzero(wet[416:441,639:642])<8 or wet[450,640]:
+        return 0
+    a=math.radians(turn)
+    fx,fy=math.sin(a),math.cos(a)
+    d=np.arange(6.,133.,2.)
+    x=np.rint(640.+fx*d).astype(np.intp)
+    y=np.rint(450.-.75*fy*d).astype(np.intp)
+    if np.any(wet[y[:34],x[:34]]) or np.count_nonzero(line[y[24:],x[24:]])<3:
+        return 0
+    return int(round(max(-205.,min(205.,10.5*turn))))
+
+
+def dry_exit(plan, segment, streak):
+    """Allow an earlier restart of an already used sprint only on visible straight land."""
+    if (streak<2 or not plan.found or plan.at_dead_end or plan.dist_to_line_px>60.
+            or plan.reach_px<305. or abs(plan.bearing_deg)>8. or abs(plan.preview_bearing_deg)>11.
+            or segment is None or segment.water_px<8000 or segment.white_line_px<600):
+        return False
+    wet,line=segment.water_mask,segment.white_line_mask
+    if wet is None or line is None or wet.shape!=(720,1280) or line.shape!=(720,1280):
+        return False
+    return (not np.any(wet[300:443:2,619:662:2])
+            and np.count_nonzero(line[210:309:2,580:701:2])>=36)
+
+
+def align_on_exit(plan, segment, yaw_dx, counts):
+    """Center the camera sooner when two observed points agree on a dry, long continuation."""
+    near,far=plan.bearing_deg,plan.preview_bearing_deg
+    if (segment is None or segment.water_px<8000 or segment.white_line_px<600
+            or plan.reach_px<285. or plan.dist_to_line_px>90. or near*far<=0
+            or abs(near-far)>10. or not 8.<=abs(near)<=45. or not 7.<=abs(far)<=46.
+            or yaw_dx*near<=0 or (abs(near)<=10. and abs(far)<=16.)):
+        return yaw_dx
+    wet,line=segment.water_mask,segment.white_line_mask
+    if wet is None or line is None or wet.shape!=(720,1280) or line.shape!=wet.shape:
+        return yaw_dx
+    heading=.35*near+.65*far
+    angle=math.radians(heading)
+    ux,uy=math.sin(angle),math.cos(angle)
+    d=np.arange(10.,221.,4.)[:,None]
+    side=np.arange(-16.,17.,4.)[None,:]
+    x=np.rint(640.+d*ux+side*uy).astype(np.intp)
+    y=np.rint(450.-.75*(d*uy-side*ux)).astype(np.intp)
+    if np.any(wet[y,x]):
+        return yaw_dx
+    support=np.any(line[y[20:],x[20:]]>0,axis=1)
+    if np.count_nonzero(support)<14 or np.count_nonzero(support[-12:])<5:
+        return yaw_dx
+    counts["align_exit"]+=1
+    return int(round(max(-188.,min(188.,heading*5.7))))
+
+
+def _arm_evidence(mask, sign):
+    """Require a contiguous lateral leg touching the area beside the player, not isolated dots."""
+    if mask is None or mask.shape!=(720,1280):
+        return None
+    side = mask[196:555,640:992] if sign>0 else mask[196:555,289:641][:,::-1]
+    small = cv2.resize(side,(176,180),interpolation=cv2.INTER_AREA)
+    small = cv2.morphologyEx(small,cv2.MORPH_CLOSE,np.ones((3,9),np.uint8))
+    lines = cv2.HoughLinesP(small,1,np.pi/180,threshold=26,minLineLength=43,maxLineGap=10)
+    if lines is None:
+        return None
+    best=None
+    for x0,y0,x1,y1 in lines[:,0,:].astype(int):
+        if x1<x0:
+            x0,x1,y0,y1=x1,x0,y1,y0
+        n=x1-x0
+        if n<43 or x0>57 or x1<72 or abs(y1-y0)>n*.80:
+            continue
+        y_at_feet=196+2*(y0-(y1-y0)*x0/n)
+        if not 198<=y_at_feet<=526:
+            continue
+        if y_at_feet<283 and x1<89:
+            continue
+        score=n-.55*x0-.18*abs(426-y_at_feet)
+        if best is None or score>best[0]:
+            best=(float(score),float(y_at_feet),int(n)*2)
+    return best
+
+def turn_choice(mask, pref=0):
+    a=_arm_evidence(mask,-1)
+    b=_arm_evidence(mask,1)
+    if a and b:
+        # Do not guess at a symmetrical T or crossing.
+        if not pref and abs(a[0]-b[0]) < 32:
+            return None
+        sign=pref if pref else (1 if b[0]>a[0] else -1)
+    elif a or b:
+        sign=-1 if a else 1
+    else:
+        return None
+    arm=a if sign<0 else b
+    return sign,arm[1],arm[2]
+
+def _arm_plan(normal, cue):
+    sign,y,length=cue
+    # Slow steering when still approaching a visible corner, then pivot at the elbow.
+    fwd=max(0.,450.-y)
+    magnitude=82. if fwd<=82 else 61. if fwd<120 else 28. if fwd<165 else 15.
+    return _replace(normal,found=True,at_dead_end=False,bearing_deg=sign*magnitude,
+        preview_bearing_deg=sign*max(46.,magnitude),seed_xy=(640.,y),
+        target_xy=(640.+sign*min(length,155.),y),preview_xy=(640.+sign*min(length,240.),y),
+        dist_to_line_px=min(normal.dist_to_line_px,95.),reach_px=max(140.,min(210.,float(length))))
+
+def _forward_arc(mask, water, *, max_radius=305, hidden_elbow=False):
+    """Second opinion when the tracked arm touches the heels instead of the forward road.
+
+    Score observed ribbon fragments in two forward distance bands. A nearer fragment under
+    the feet often belongs to the previous leg during a turn. It must not decide the
+    direction if a longer and straighter continuation is visible in front of the avatar.
+    """
+    if mask is None or mask.shape!=(720,1280):
+        return None
+    roi=mask[194:478,320:960].copy()
+    roi[112:267,284:362]=0
+    # Reduce the cost of connected components and close only narrow print seams.
+    small=cv2.resize(roi,(160,71),interpolation=cv2.INTER_AREA)
+    small=cv2.morphologyEx((small>=40).astype(np.uint8),cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    n,labels,stats,_=cv2.connectedComponentsWithStats(small)
+    best=None
+    for k in range(1,n):
+        x,y,w,h,area=stats[k]
+        if area<22 or max(w,h)<11 or area>18*(w+h):
+            continue
+        ys,xs=np.nonzero(labels==k)
+        dx=(xs-80)*4.+2.
+        dy=(64-ys)*4./.75-2.
+        r=np.hypot(dx,dy)
+        front=dy>=8.
+        gap = float(r.min())
+        # A player-sized occlusion can hide the start of the returning ribbon.
+        # Require a long, centered strip of visible road and a fully dry chord.
+        extended = (hidden_elbow and water is not None and 213. < gap <= 248.
+                    and r.max()-gap >= 110. and np.min(np.abs(dx)) <= 102.
+                    and dy.max() >= 265. and area >= 68)
+        if not front.any() or (gap>213. and not extended):
+            continue
+        if r.min()>162. and np.min(np.abs(dx))>102.:
+            continue
+        if r.max()<174. or r.max()-r.min()<48.:
+            continue
+        band=(r>=156.)&(r<=max_radius)&front
+        if np.count_nonzero(band)<15:
+            continue
+        angles=np.degrees(np.arctan2(dx,dy))
+        # Select the advancing part of a curved centerline, not a tangential return strip.
+        n1=band&(r<=226.)
+        n2=band&(r>=225.)
+        if np.count_nonzero(n1)<5:
+            n1=band
+        if np.count_nonzero(n2)<5:
+            n2=band
+        near=float(np.median(angles[n1]));far=float(np.median(angles[n2]))
+        if abs(near)>84. or abs(near-far)>63.:
+            continue
+        j=np.argmin(np.abs(angles-near)+np.abs(r-198.)*.16+np.where(band,0,2000))
+        jj=np.argmin(np.abs(angles-far)+np.abs(r-272.)*.16+np.where(band,0,2000))
+        x1,y1=640+dx[j],450-dy[j]*.75
+        x2,y2=640+dx[jj],450-dy[jj]*.75
+        if water is not None:
+            # A parallel line on another bank must not win a turn.
+            ii=np.linspace(0.05,.98,25)
+            crossed=water[np.rint(450+(y1-450)*ii).astype(int),np.rint(640+(x1-640)*ii).astype(int)]>0
+            if extended:
+                if (abs(near) > 40. or abs(far-near) > 16. or np.any(crossed)
+                        or water[int(y1),int(x1)] or water[int(y2),int(x2)]):
+                    continue
+                yy = np.rint(450+(y1-450)*ii).astype(int)
+                xx = np.rint(640+(x1-640)*ii).astype(int)
+                if np.any(water[yy,xx-12]) or np.any(water[yy,xx+12]):
+                    continue
+            if crossed.sum()>8 or (water[int(y1),int(x1)] and water[int(y2),int(x2)]):
+                continue
+        score=abs(near)*.64+abs(far)*.36-.09*min(160.,float(r.max()-r.min()))-.04*min(310.,float(r.max()))
+        if best is None or score<best[0]:
+            best=score,near,far,(float(x1),float(y1)),(float(x2),float(y2)),float(r.max())
+    return best
+
+def forward_plan(img,segment,normal,wl,painted):
+    if segment is None or segment.water_px<8000 or img.shape!=(720,1280,3):
+        return None
+    water=segment.water_mask
+    candidates=[]
+    for source in [wl,painted]:
+        arc=_forward_arc(source,water,hidden_elbow=(source is painted and (normal.at_dead_end
+                                                or (abs(normal.bearing_deg)>=80. and normal.target_xy[1]>=450.))
+                                                and normal.rear_px>=900 and wl is not None))
+        if arc is None:
+            continue
+        score,near,far,p,q,reach=arc
+        if normal.at_dead_end and reach<230. and abs(near)<15. and abs(far)<18.:
+            continue
+        if normal.found and not normal.at_dead_end and abs(normal.bearing_deg)<12 and normal.reach_px>185 and abs(near)>52:
+            continue
+        candidates.append(arc)
+    if not candidates:
+        return None
+    score,near,far,p,q,reach=min(candidates,key=lambda x:x[0])
+    return _replace(normal,found=True,at_dead_end=False,bearing_deg=near,
+        preview_bearing_deg=far, target_xy=p,preview_xy=q,reach_px=min(219.,reach),dist_to_line_px=min(90.,normal.dist_to_line_px))
+
+
+def _short_forward_leg(plan, segment):
+    """A brief elbow under the heel must not overrule a clearly visible route ahead."""
+    if (segment is None or segment.white_line_px<600 or segment.water_px<8000
+            or not plan.found or plan.at_dead_end or abs(plan.bearing_deg)<75.
+            or plan.target_xy[1]<445. or plan.reach_px>225.):
+        return None
+    line,water=segment.white_line_mask,segment.water_mask
+    if line is None or water is None or line.shape!=(720,1280) or water.shape!=line.shape:
+        return None
+    # Inspect the original forward mask, before removing the entire player box.
+    # No extrapolation from the rear, no new line generated from the terrain.
+    yy,xx=np.nonzero(line[276:416:2,500:781:2])
+    dx,dy=2.*xx-140.,(174.-2.*yy)/.75
+    r=np.hypot(dx,dy)
+    ahead=(r>=65.) & (r<=203.) & (np.abs(dx)<dy*.85)
+    if np.count_nonzero(ahead)<68:
+        return None
+    close=ahead & (r>=85.) & (r<142.)
+    far=ahead & (r>=142.)
+    if np.count_nonzero(close)<24 or np.count_nonzero(far)<18:
+        return None
+    if np.ptp(dy[ahead])<48. or np.ptp(np.percentile(dx[close],[5.,95.]))>150.:
+        return None
+    def pick(band,distance):
+        indices=np.flatnonzero(band)
+        score=np.abs(dx[indices])*.55+np.abs(r[indices]-distance)
+        j=indices[np.argmin(score)]
+        local=band & (np.abs(dy-dy[j])<8.) & (np.abs(dx-dx[j])<22.)
+        return float(np.median(dx[local])),float(np.median(dy[local]))
+    x,y=pick(close,117.)
+    u,v=pick(far,166.)
+    if abs(x-u)>74. or v-y<4.:
+        return None
+    near=math.degrees(math.atan2(x,y))
+    preview=math.degrees(math.atan2(u,v))
+    if abs(near)>36. or abs(preview-near)>29.:
+        return None
+    # Require real nearby paint and a dry path both to and beyond the target.
+    for x0,y0,a,b in ((0.,0.,x,y),(x,y,u,v)):
+        xs=np.rint(np.linspace(640.+x0,640.+a,32)).astype(np.intp)
+        ys=np.rint(np.linspace(450.-.75*y0,450.-.75*b,32)).astype(np.intp)
+        width=np.minimum(7,np.rint(.18*(450.-ys))).astype(np.intp)
+        if np.any(water[ys,xs]) or np.any(water[ys,xs-width]) or np.any(water[ys,xs+width]):
+            return None
+    return _replace(plan,bearing_deg=near,preview_bearing_deg=preview,
+                    target_xy=(640.+x,450.-.75*y),preview_xy=(640.+u,450.-.75*v),
+                    reach_px=min(201.,max(145.,v)),dist_to_line_px=abs(x))
+
+
+def plan_or_recover(plan_fn,img,segment,pref=0):
+    plan=_plan_from_masks(plan_fn,img,segment,pref)
+    if not pref and img.shape==(720,1280,3):
+        return _short_forward_leg(plan,segment) or plan
+    return plan
+
+
+def _plan_from_masks(plan_fn,img,segment,pref=0):
+    """Compare line evidence at junctions before committing to a turnaround."""
+    wl=segment.white_line_mask if segment is not None and segment.white_line_px>=600 else None
+    normal=plan_fn(img,seg_white_line_mask=wl,preferred_side_sign=pref)
+    if segment is None or img.shape!=(720,1280,3):
+        return normal
+    if (normal.found and not normal.at_dead_end and normal.reach_px>=220.
+            and abs(normal.bearing_deg)<48. and abs(normal.preview_bearing_deg)<42.):
+        return normal
+    painted=stripe_mask(img,segment)
+    forward=forward_plan(img,segment,normal,wl,painted)
+    if forward is not None:
+        return forward
+    if normal.found and not normal.at_dead_end and (normal.reach_px>=220. or abs(normal.bearing_deg)>42.):
+        return normal
+    weak=normal.at_dead_end or not normal.found or normal.reach_px<125.
+    if painted is not None:
+        pi=plan_fn(img,line_mask=painted,preferred_side_sign=pref)
+        if pi.found and not pi.at_dead_end and pi.dist_to_line_px<=115 and pi.reach_px>=145.:
+            if (abs(pi.bearing_deg)>=72. and pi.target_xy[1]>=445. and normal.found
+                    and not normal.at_dead_end and normal.reach_px>=135. and normal.dist_to_line_px<=105.
+                    and abs(normal.bearing_deg)<=46. and 0.<normal.target_xy[1]<=390.
+                    and 0.<normal.target_xy[0]<1280. and segment.water_mask is not None
+                    and segment.water_mask.shape==(720,1280)):
+                # A short rear fragment in the paint mask must not overwrite
+                # a forward model track when its whole approach is on land.
+                tx,ty=normal.target_xy
+                xx=np.rint(np.linspace(640.,tx,32)).astype(np.intp)
+                yy=np.rint(np.linspace(450.,ty,32)).astype(np.intp)
+                if not np.any(segment.water_mask[yy,xx]):
+                    return normal
+            if abs(pi.bearing_deg)>34 or abs(pi.preview_bearing_deg)>32:
+                return pi
+            if weak and pi.reach_px>normal.reach_px+55:
+                return pi
+    if weak:
+        if wl is not None:
+            cue=turn_choice(wl,pref)
+            if cue:
+                return _arm_plan(normal,cue)
+        if painted is not None:
+            cue=turn_choice(painted,pref)
+            if cue:
+                return _arm_plan(normal,cue)
+        if (normal.at_dead_end or wl is not None) and segment.water_px>=8000:
+            cv_mask=detect_route_line(img)
+            if cv_mask is not None:
+                cv_mask=cv_mask.copy()
+                cv_mask[segment.water_mask>0]=0
+                cue=turn_choice(cv_mask,pref)
+                if cue:
+                    return _arm_plan(normal,cue)
+        if segment.water_px>=12000:
+            alt=grass_ribbon(img,segment.water_mask)
+            if alt is not None:
+                plan=plan_fn(img,line_mask=alt,preferred_side_sign=pref)
+                if (plan.found and not plan.at_dead_end and plan.reach_px>=110 and
+                        abs(plan.bearing_deg)<=48 and plan.dist_to_line_px<=150):
+                    return plan
+    return normal
+
+def probe_corner(runtime,adapter,plan_fn,move_fn,sign):
+    """One small, stopped view check. Restore heading if there is no forward leg."""
+    from maapetit.agent.navigation.models import NavigationError
+    delta=210*sign
+    if runtime.stopped:
+        return False
+    adapter.check()
+    if move_fn(runtime.controller,delta,0) is False:
+        raise NavigationError("检查转角时镜头移动失败")
+    runtime.sleep(.105)
+    for _ in range(2):
+        if runtime.stopped:
+            return False
+        frame=runtime.capture()
+        if frame is None:
+            break
+        plan=plan_fn(frame)
+        if not (plan.found and not plan.at_dead_end and plan.reach_px>=120.
+                and plan.dist_to_line_px<145 and -14.<=plan.bearing_deg*sign<=97.
+                and (plan.bearing_deg*sign>=20. or plan.preview_bearing_deg*sign>=18.)):
+            break
+        runtime.sleep(.045)
+    else:
+        return True
+    if not runtime.stopped:
+        adapter.check()
+        if move_fn(runtime.controller,-delta,0) is False:
+            raise NavigationError("检查转角后未能恢复镜头")
+        runtime.sleep(.095)
+    return False
+
+def turn_at_end(runtime,adapter,*,plan_fn,camera_move_fn):
+    """Use native step lengths and require a second stable sighting before resuming walk."""
+    from maapetit.agent.navigation.line_route import pitch_to_top_down
+    from maapetit.agent.navigation.models import NavigationError
+    def good(plan):
+        return (plan.found and not plan.at_dead_end and plan.reach_px>=135.
+                and abs(plan.bearing_deg)<=24. and plan.dist_to_line_px<=128.)
+    for step in range(22):
+        if runtime.stopped:
+            return False
+        adapter.check()
+        if camera_move_fn(runtime.controller,180,0) is False:
+            raise NavigationError("掉头时镜头移动失败")
+        runtime.sleep(.055)
+        if step<8 or runtime.stopped:
+            continue
+        frame=runtime.capture()
+        if frame is None or not good(plan_fn(frame)):
+            continue
+        runtime.sleep(.070)
+        if runtime.stopped:
+            return False
+        second=runtime.capture()
+        if second is not None and good(plan_fn(second)):
+            pitch_to_top_down(runtime,adapter,steps=2,dy_step=160,camera_move_fn=camera_move_fn)
+            return True
+    if not runtime.stopped:
+        pitch_to_top_down(runtime,adapter,steps=2,dy_step=160,camera_move_fn=camera_move_fn)
+    return False
+
+
+
+# Per-cast state for the existing opt-in pond task. Never sends input.
+from collections import Counter as _Counter
+import zlib as _zlib
+from maapetit.agent import fishing_vision as _fishing
+from maapetit.agent.pond_v015_vision import detect_inland_bobber, detect_inland_bobber_ripple
+
+
+def _fingerprint(frame):
+    """Exclude most of the static HUD. Count motion evidence only on changed frames."""
+    if frame is None or frame.ndim != 3 or frame.size == 0:
+        return None
+    return _zlib.crc32(frame[75:640:12,70:1195:12].tobytes())
+
+
+def _dim_hook(vision, frame):
+    """Use the normal full template bank on small, plausible *dim* gold clusters only."""
+    if (frame is None or frame.ndim != 3 or frame.shape[2] != 3
+            or not getattr(vision, '_bite_templates', None)):
+        return None
+    x, y, width, height = _fishing.BITE_SEARCH_ROI
+    patch = frame[y:y+height, x:x+width]
+    h, w = patch.shape[:2]
+    if h < 40 or w < 40:
+        return None
+    half = cv2.resize(patch, (w//2, h//2), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(half, cv2.COLOR_BGR2HSV)
+    # Limit to compact gold areas that fall below the native bright pixel threshold.
+    sample = cv2.inRange(hsv, (11, 77, 119), (33, 245, 213))
+    if cv2.countNonZero(sample) < 10:
+        return None
+    small = cv2.morphologyEx(sample, cv2.MORPH_CLOSE, np.ones((3,3),np.uint8))
+    n,labels,stats,_ = cv2.connectedComponentsWithStats(small)
+    candidates = []
+    for i in range(1,n):
+        px,py,pw,ph,area = map(int,stats[i])
+        if not (4<=pw<=22 and 4<=ph<=22 and 12<=area<=235 and .4<=pw/ph<=2.3):
+            continue
+        candidates.append((abs(pw-10)+abs(ph-11),px,py,pw,ph,i))
+    best = None
+    for _,px,py,pw,ph,i in sorted(candidates)[:5]:
+        light=hsv[py:py+ph,px:px+pw,2][labels[py:py+ph,px:px+pw]==i]
+        if light.size<10:
+            continue
+        level=float(np.percentile(light,80))
+        if not 123<=level<=205:
+            continue
+        x0,y0=max(0,2*px-18),max(0,2*py-18)
+        crop=patch[y0:2*(py+ph)+18,x0:2*(px+pw)+18]
+        lit=cv2.convertScaleAbs(crop,alpha=min(1.84,243./level))
+        candidate=vision._match_bite_in_crop(lit,x+x0,y+y0,None)
+        if candidate is None or candidate.cc_score<.88 or candidate.sq_score<.84:
+            continue
+        if best is None or candidate.cc_score>best.cc_score:
+            best=candidate
+    return best
+
+
+class BiteView:
+    """Delegates everything except the fallback for otherwise missed bite icons."""
+    def __init__(self, vision, watch):
+        self.vision=vision
+        self.watch=watch
+        self.last_probe=-1e6
+        self.previous=None
+
+    def __getattr__(self,name):
+        return getattr(self.vision,name)
+
+    def detect_bite(self, frame):
+        if frame is None:
+            return None
+        hit=self.vision.detect_bite(frame)
+        if hit is not None:
+            return hit
+        now=task_time.monotonic()
+        if now-self.watch.released<.85 or now-self.last_probe<.135:
+            return None
+        self.last_probe=now
+        if (not getattr(self.vision,'rod_action_ready',False)
+                or _fishing.is_idle_hud(self.vision,frame)
+                or not self.vision.is_fishing_rod_active(frame)):
+            self.previous=None
+            return None
+        extra=_dim_hook(self.vision,frame)
+        if extra is None:
+            self.previous=None
+            return None
+        # Never use just the hue. Medium-confidence matches require temporal agreement.
+        pos=extra.box[:2]
+        prior=self.previous
+        self.previous=(pos,now)
+        if ((extra.cc_score>=.954 and extra.sq_score>=.92)
+                or (prior and now-prior[1]<=.42 and math.dist(prior[0],pos)<=36)):
+            self.watch.dim=True
+            return extra
+        return None
+
+
+class PondAimGuard:
+    """Cancel a stationary invalid red circle, only after several updated frames.
+    Normal hits, brief red crossings, stamina OCR and the native stop policy keep priority.
+    """
+    def __init__(self, stop_ctrl, started, *, is_gold=False):
+        self.control=stop_ctrl
+        self.started=started
+        self.gold=is_gold
+        self.anchor=None
+        self.red_since=0.
+        self.count=0
+        self.last_signature=None
+
+    def __call__(self,frame,ret):
+        reason=self.control.timed_stop()
+        if reason:
+            return reason
+        if self.gold or ret is None or ret.state!='red':
+            self.anchor=None
+            self.count=0
+            return None
+        now=task_time.monotonic()
+        key=_fingerprint(frame)
+        pos=(ret.cx,ret.cy)
+        if self.anchor is None or math.dist(self.anchor,pos)>13.:
+            self.anchor=pos
+            self.red_since=now
+            self.count=1
+        elif key is not None and key!=self.last_signature:
+            self.count+=1
+        self.last_signature=key
+        if self.count>=4 and now-self.red_since>=.46 and now-self.started>=1.35:
+            return 'red_stall'
+        return None
+
+
+class CastWatch:
+    """One reference frame per cast. Do not infer escape from a single blank detection."""
+    def __init__(self, detect, drop, *, segment_frame=None, detect_fish_with_water=None,
+                 runtime=None, vision=None, cast_idx=0, metrics=None, rescue=None):
+        self.detect=detect
+        self.drop=drop
+        self.segment=segment_frame
+        self.with_water=detect_fish_with_water
+        self.rescue=rescue
+        self.runtime=runtime
+        self.vision=vision
+        self.cast_idx=cast_idx
+        self.released=task_time.monotonic()
+        self.counts=metrics.n if metrics is not None else _Counter()
+        self.dim=False
+        self.warned=set()
+        self.reason=''
+        self.bite_at=None
+        self.protect_rare=False
+        self.ripple_seen=False
+        self.opening_xy=None
+        self.opening_ring=False
+        self.clear_ring_at=None
+        self.next_ripple_at=1.0
+        self.anchor_at=None
+        self.last_probe=None
+        self.frames=0
+        self.reset()
+
+    def reset(self):
+        self.prev_dist=None
+        self.anchor=None
+        self.anchor_at=None
+        self.pending=None
+        self.pending_count=0
+        self.far_count=0
+        self.away_since=None
+        self.last_near=None
+        self.blank_count=0
+        self.empty_since=None
+        self.idle_count=0
+        self.last_idle_check=-1e6
+        self.last_probe=None
+        self.last_sig=None
+        self.frozen_since=None
+        self.fresh_after=task_time.monotonic()+.65
+        self.last_rescue=-1e6
+        self.clear_ring_at=None
+        self.far_gate=None
+        self.reason=''
+
+    def note(self, key, msg, *, detail=True):
+        if key in self.warned:
+            return
+        self.warned.add(key)
+        self.counts[key]+=1
+        if self.runtime is not None and not self.runtime.stopped:
+            self.runtime.log(f"第 {self.cast_idx} 竿{msg}",detail=detail)
+
+    def _clear_away(self):
+        self.away_since=None
+        self.far_count=0
+        self.prev_dist=None
+        self.far_gate=None
+
+    def _bobber(self, frame, water):
+        # Large camera jumps or another rod must not overwrite the local anchor on two frames.
+        candidate=detect_inland_bobber(frame,water,expected_xy=self.drop)
+        if candidate is None:
+            self.pending=None
+            self.pending_count=0
+            return
+        offset=math.dist(candidate,self.drop) if self.drop is not None else 0.
+        if self.drop is not None and offset>175.:
+            self.note('remote_float',f"浮标候选偏离落点 {offset:.0f}px，保留原落点复核。")
+            self.pending=None
+            self.pending_count=0
+            return
+        if self.pending is not None and math.dist(candidate,self.pending)<=23.:
+            self.pending_count+=1
+        else:
+            self.pending_count=1
+        self.pending=candidate
+        needed=2 if self.drop is None or offset<=90 else 3
+        if self.pending_count>=needed:
+            self.anchor=candidate
+            self.anchor_at=task_time.monotonic()
+            self._clear_away()
+            self.blank_count=0
+            if offset>90:
+                self.note('float_shift',f"浮标连续确认，已按实际位置校正 {offset:.0f}px。")
+
+    @staticmethod
+    def _open_water(water,point):
+        if water is None or point is None:
+            return False
+        x,y=map(int,point)
+        h,w=water.shape[:2]
+        if not (34<=x<w-34 and 34<=y<h-34):
+            return False
+        return cv2.countNonZero(water[y-34:y+35,x-34:x+35])>=3650
+
+    def _ripple(self,frame,water,elapsed,*,early=False):
+        # A landing splash or steady glare often fills the annulus from the very
+        # first sample. A new ring after clear water is independent evidence.
+        pos=self.anchor
+        if pos is None:
+            sample=detect_inland_bobber(frame,water,expected_xy=self.drop) if early else self.pending
+            if sample is not None and self.drop is not None and math.dist(sample,self.drop)<=90.:
+                pos=sample
+        if pos is None:
+            return False
+        if not detect_inland_bobber_ripple(frame,water,pos):
+            if self.opening_ring and self.anchor is not None and not early:
+                self.clear_ring_at=elapsed
+            return False
+        if not self.protect_rare:
+            if early or (elapsed<1.60 and self.clear_ring_at is None):
+                if not self.opening_ring:
+                    self.opening_xy=pos
+                    self.counts["splash"]+=1
+                    self.opening_ring=True
+                return False
+            if self.opening_ring and self.clear_ring_at is None:
+                # One persistent ring is still the same observation, regardless
+                # of the number of different frames in the vicinity.
+                return False
+        self.ripple_seen=True
+        self._clear_away()
+        self.blank_count=0
+        if self.opening_ring:self.counts["second_ring"]+=1
+        self.note("ripple",f"浮漂周围出现水纹（{elapsed:.1f} 秒），保留本竿，继续等咬钩。")
+        return True
+
+    def _clear_departure(self,frame,water,ref,near,now,elapsed,extra):
+        """An opening ring needs sustained *positive* departure evidence to retract.
+        No time-only decision, no single blank, stale frame or uncertain float.
+        """
+        if not self.opening_ring or self.protect_rare:
+            return True
+        if (elapsed<4.65 or not self._open_water(water,ref) or near<138.
+                or self.far_count<4 or self.away_since is None or now-self.away_since<1.
+                or (self.last_near is not None and now-self.last_near<2.0)):
+            self.far_gate=None
+            return False
+        if self.far_gate is None:
+            self.far_gate=now
+            return False
+        if now-self.far_gate<.19:return False
+        # The camera can pan after a cast. Require a current bobber near our
+        # anchor or a previously measured drop, never a far-away candidate.
+        actual=detect_inland_bobber(frame,water,expected_xy=ref)
+        if (actual is None or math.dist(actual,ref)>35. or self.opening_xy is None
+                or math.dist(actual,self.opening_xy)>42.):
+            self.far_gate=None
+            return False
+        if self.rescue is not None:
+            weak=self.rescue(frame,water) if extra is None else extra
+            self.last_rescue=now
+            if any(math.hypot(f.cx-actual[0],f.cy-actual[1])<=112. for f in weak):
+                self._clear_away()
+                self.last_near=now
+                self.note('restored_shadow','收竿前在浮漂附近找回鱼影，继续等咬钩。')
+                return False
+        self.counts['splash_away']+=1
+        return True
+
+    def __call__(self, frame, now, start):
+        if frame is None or (self.runtime is not None and self.runtime.stopped):
+            return False
+        elapsed=now-start
+        if now<self.fresh_after or elapsed<1.0:
+            return False
+        # Keep the immediate splash out of the observation window, as in beta.7.
+        if elapsed<1.30:
+            if not self.ripple_seen and self.segment is not None and elapsed>=self.next_ripple_at:
+                self.next_ripple_at=elapsed+.25
+                early=self.segment(frame)
+                if early is not None and early.water_px>=2000:
+                    self._ripple(frame,early.water_mask,elapsed,early=True)
+            return False
+        if self.vision is not None and now-self.last_idle_check>=.105:
+            self.last_idle_check=now
+            idle=_fishing.is_idle_hud(self.vision,frame)
+            self.idle_count=self.idle_count+1 if idle else 0
+            if idle:
+                self._clear_away()
+                if (self.idle_count>=3 and elapsed>=1.75 and self.vision.rod_action_ready
+                    and self.vision.is_fishing_rod_equipped(frame)
+                    and not self.vision.is_fishing_rod_active(frame)):
+                    self.reason='idle'
+                    return True
+                return False
+        if self.idle_count or self.ripple_seen:
+            return False
+        # Fresh samples, with shorter spacing when the target is moving away.
+        # Quiet, locked casts only need periodic fish tracking. The native bite
+        # icon detector still checks every frame, with priority over recovery.
+        spacing=.22 if self.far_count else (.29 if self.blank_count else .36)
+        if self.last_probe is not None and now-self.last_probe<spacing:
+            return False
+        self.last_probe=now
+        signature=_fingerprint(frame)
+        if signature is None or signature==self.last_sig:
+            if self.frozen_since is None:self.frozen_since=now
+            self._clear_away()
+            self.blank_count=0
+            if now-self.frozen_since>=1.3:
+                self.note('stale_frame','画面暂未更新，重新读取咬钩和浮标状态。',detail=False)
+            return False
+        self.last_sig=signature
+        self.frozen_since=None
+        self.frames+=1
+        water=None
+        pair_owner=getattr(self.detect,"__self__",None)
+        paired_hits=None
+        if (isinstance(pair_owner,PondModels) and pair_owner.parallel and self.segment is not None
+                and self.with_water is not None and (self.anchor is not None or self.drop is not None)):
+            sg,paired_hits=pair_owner.scan(frame,refine=False,for_escape=True,water_only=True)
+            if sg is None or sg.water_px<2000:
+                paired_hits=None
+        else:
+            sg=self.segment(frame) if self.segment is not None else None
+        if sg is not None and sg.water_px>=2000:
+            water=sg.water_mask
+            if self.anchor is None:
+                self._bobber(frame, water)
+            if self._ripple(frame,water,elapsed):
+                return False
+        ref=self.anchor if self.anchor is not None else self.drop
+        if ref is None:
+            self._clear_away()
+            if elapsed>=3.2:
+                self.note("no_float","未定位到浮标，继续复核咬钩图标。",detail=False)
+            return False
+        hits=(paired_hits if paired_hits is not None else
+              self.with_water(frame,water) if self.with_water is not None and water is not None
+              else self.detect(frame))
+        if self.runtime is not None and self.runtime.stopped:
+            return False
+        # After the float has been confirmed, do not keep an unrelated shadow
+        # near the *old* crosshair alive forever. Allow a short hand-over window.
+        age=now-self.released
+        transition=(self.anchor is not None and self.anchor_at is not None and now-self.anchor_at<.85)
+        def distance(h):
+            p=(h.cx,h.cy)
+            value=math.dist(p,ref)
+            return min(value,math.dist(p,self.drop)) if transition and self.drop is not None else value
+        near=min((distance(h) for h in hits),default=math.inf)
+        if not self.protect_rare and age>=7.5:
+            radius=75. if self.anchor is not None else 82.
+        else:
+            radius=105.
+        # Only strong evidence renews the full grace period. Uncertain hits
+        # should not indefinitely reset the same stalled cast.
+        extra=None
+        if (near>radius and water is not None and self.rescue is not None and age>=2.05 and now-self.last_rescue>=.75):
+            self.last_rescue=now
+            extra=list(self.rescue(frame,water))
+            nearer=min((distance(h) for h in extra),default=math.inf)
+            weak_limit=88. if age<7.5 else 60.
+            if nearer<=weak_limit:
+                self.note('restored_shadow','常规识别暂失，二次复核在浮标附近找回鱼影。')
+                near=nearer
+        if near<=radius:
+            self._clear_away()
+            self.last_near=now
+            self.blank_count=0
+            self.empty_since=None
+            if age>=7.5:
+                self.note('patient',f'已经等待 {age:.1f} 秒，鱼影仍在落点附近，继续等咬钩。',detail=False)
+            return False
+        if self.segment is not None and (sg is None or sg.water_px<10000):
+            self._clear_away()
+            self.blank_count=0
+            self.empty_since=None
+            if elapsed>=3.5:
+                self.note('water_missing','水面暂时未识别，重新核对鱼竿和浮标。',detail=False)
+            return False
+        # Enough water on the screen is not evidence that the drop itself
+        # is visible. A shore mask or obstruction cannot prove departure.
+        if water is not None:
+            x,y=(int(round(n)) for n in ref)
+            h,w=water.shape[:2]
+            if (x<10 or y<10 or x>=w-10 or y>=h-10 or
+                    cv2.countNonZero(water[y-10:y+11,x-10:x+11])<110):
+                self._clear_away()
+                self.blank_count=0
+                self.empty_since=None
+                if "local_water_lost" not in self.warned:
+                    self.counts["local_water_lost"]+=1
+                    self.warned.add("local_water_lost")
+                return False
+        if not math.isfinite(near):
+            self._clear_away()
+            self.blank_count+=1
+            if self.empty_since is None:self.empty_since=now
+            if elapsed>=3.25 and self.blank_count>=3:
+                self.note('blank','浮标附近未识别到鱼影，正在复查，暂不收竿。',detail=False)
+            # An empty pond is weaker evidence than a tracked target moving away.
+            # Protect late bites, including the observed 13.88-second success.
+            known_float=self.anchor is not None
+            drop_clear=(age>=14.2 and 'remote_float' not in self.warned
+                        and self._open_water(water,self.drop))
+            if (age>=14.15 and self.blank_count>=6 and now-self.empty_since>=1.6
+                    and (known_float or drop_clear) and water is not None
+                    and (self.last_near is None or now-self.last_near>=2.)):
+                self.reason='empty'
+                return True
+            return False
+        self.blank_count=0
+        self.empty_since=None
+        approaching=self.prev_dist is not None and near<=185. and self.prev_dist-near>=7.
+        self.prev_dist=near
+        grace=.75 if self.protect_rare else (.43 if age>=7.5 else .60)
+        if approaching or (self.last_near is not None and now-self.last_near<grace):
+            self.far_gate=None
+            self.away_since=None
+            self.far_count=0
+            return False
+        if self.away_since is None:self.away_since=now
+        self.far_count+=1
+        remote='remote_float' in self.warned and self.anchor is None
+        strong_away=(self.anchor is not None and near>=165.)
+        # Do not interrupt a long bite just because its animation has not started.
+        # Early release requires fresh, distant, non-approaching detections.
+        if self.protect_rare or remote:
+            limit=5.5 if remote else (4.45 if self.anchor is None else 3.65)
+            count,spread=4,.88
+        elif strong_away:
+            limit,count,spread=2.90,4,.69
+        elif age>=7.5 and near<=105.:
+            limit,count,spread=7.5,4,.81
+        else:
+            limit=3.40 if self.anchor is not None else 3.85
+            count,spread=3,.53
+        if age>=limit and self.far_count>=count and now-self.away_since>=spread:
+            if not self._clear_departure(frame,water,ref,near,now,elapsed,extra):
+                return False
+            if self.runtime is not None and self.runtime.stopped:return False
+            self.reason='away'
+            self.note('away_evidence',f'连续 {self.far_count} 帧目标偏离，'
+                      f'最近 {near:.0f}px，判定半径 {radius:.0f}px，'
+                      f'浮标{"已确认" if self.anchor is not None else "按落点估计"}，复核咬钩。')
+            return True
+        return False
+
+
+# Fast pond cancellation only. No changes to the shipped coastal module.
+from maapetit.agent import coastal_vision as _coast
+from maapetit.agent.img_types import Frame
+from maapetit.agent.protocols import RuntimeProtocol, ForegroundInputProtocol, CoastalVisionProtocol, FishingVisionProtocol
+from collections.abc import Callable
+from dataclasses import replace
+
+
+def _dry_point(water, ret, side):
+    """Rank dry landing pads by proximity and clearance, away from the avatar and toolbar."""
+    if water is None or water.shape!=(720,1280) or cv2.countNonZero(water)<10000:
+        return None
+    if cv2.countNonZero(water[140:620,210:1070])<7000:
+        return None
+    # A mask guides movement only. Only a detected red landing ring proves invalid terrain.
+    best=None
+    for y in (546,584,615,504,464,412,355):
+        for x in (640,585,695,538,742,492,788,440,840):
+            if y<520 and abs(x-640)<96:
+                continue
+            stripe=water[y-36:y+37,x-36:x+37]
+            if cv2.countNonZero(stripe)>stripe.size*.035 or cv2.countNonZero(water[y-16:y+17,x-16:x+17]):
+                continue
+            if math.hypot(x-ret.cx,y-ret.cy)<58.:
+                continue
+            # Avoid overshooting into the opposite pond when the dry path is narrow.
+            cost=math.hypot(x-ret.cx,y-ret.cy)+.56*math.hypot(x-640,y-533)
+            if side=='left' and x<580 or side=='right' and x>700:
+                cost+=124.
+            if y<430:cost+=80.
+            if best is None or cost<best[0]:
+                best=(cost,x,y)
+    return best[1:] if best else None
+
+
+def _cancel_pond_cast(exit_state, *, pond_segment=None, **kw):
+    runtime=kw['runtime']
+    evidence=kw['evidence']
+    ret=evidence.last_ret
+    servo=kw['servo']
+    detect=kw['detect_reticle']
+    move=kw['move_fn']
+    def stopped():
+        return _coast._ReleaseStopped(frame=evidence.last_frame)
+    def cancelled(red):
+        return _coast._ReleaseCancelled(reason=exit_state.reason,on_red=red,target=exit_state.target)
+    if runtime.stopped:return stopped()
+    if (pond_segment is None or ret is None or not kw['verify_fish_before_release']
+            or exit_state.abort_triggered or exit_state.reason not in ('out_of_range','timeout','on_target_miss')):
+        return _coast._execute_cancel_pull(exit_state,**kw)
+    if ret.state=='red':
+        # Never move a stable invalid point back onto water just to cancel.
+        runtime.sleep(.035)
+        if runtime.stopped:return stopped()
+        fr=runtime.capture()
+        if fr is None or runtime.stopped:return stopped()
+        ret=detect(fr,(ret.cx,ret.cy))
+        evidence.last_frame=fr
+        evidence.last_ret=ret
+        if ret is not None and ret.state=='red':
+            evidence.record_red(fr,ret)
+            runtime.log("已确认落点在岸上，直接取消本次瞄准。",detail=True)
+            return cancelled(True)
+        if ret is None:return _coast._execute_cancel_pull(exit_state,**kw)
+    if ret.state!='miss' or evidence.last_frame is None:
+        return _coast._execute_cancel_pull(exit_state,**kw)
+    seg=pond_segment(evidence.last_frame)
+    if runtime.stopped:return stopped()
+    pt=_dry_point(seg.water_mask,ret,kw['ocean_side']) if seg is not None and seg.water_px>=10000 else None
+    if pt is None:
+        return _coast._execute_cancel_pull(exit_state,**kw)
+    tx,ty=pt
+    runtime.log(f"取消瞄准：复核到岸面 ({tx},{ty})，回拉时逐帧确认红圈。",detail=True)
+    # Each burst is below the native per-chunk limit. Total input is bounded
+    # by the standard seven-step pull. Don't stack new deltas on unobserved motion.
+    budget=7
+    stalled=0
+    for cycle in range(5):
+        if runtime.stopped:return stopped()
+        if not budget or ret is None:break
+        old=(ret.cx,ret.cy)
+        dx=(tx-ret.cx)*servo.gain_x
+        dy=(ty-ret.cy)*servo.gain_y
+        if math.hypot(tx-ret.cx,ty-ret.cy)<28:
+            # The mask did not predict a red ring. Re-evaluate once using the live image.
+            next_seg=pond_segment(evidence.last_frame)
+            pt=_dry_point(next_seg.water_mask,ret,kw['ocean_side']) if next_seg is not None else None
+            if pt is None:break
+            tx,ty=pt
+            dx=(tx-ret.cx)*servo.gain_x
+            dy=(ty-ret.cy)*servo.gain_y
+        cap=min(2,budget)
+        # Do not let a heavily foreshortened vertical axis slow horizontal
+        # travel into the middle of a narrow bank.
+        mx=max(-cap*460,min(cap*460,round(dx*.92)))
+        my=max(-cap*260,min(cap*260,round(dy*.92)))
+        chunks=_coast._split_reticle_move(mx,my,max_dx_chunk=460,max_dy_chunk=260)
+        if not chunks or len(chunks)>budget:break
+        for j,(cx,cy) in enumerate(chunks):
+            if j:runtime.sleep(.016)
+            if runtime.stopped:return stopped()
+            if move(runtime.controller,cx,cy,humanize=False) is False:
+                return cancelled(False)
+            budget-=1
+        for sample in range(2):
+            runtime.sleep(.075 if sample==0 else .045)
+            if runtime.stopped:return stopped()
+            fr=runtime.capture()
+            if fr is None or runtime.stopped:return stopped()
+            ret=detect(fr,None)
+            evidence.last_frame=fr
+            evidence.last_ret=ret
+            if ret is not None and ret.state=='red':
+                evidence.record_red(fr,ret)
+                runtime.log(f"已回拉到岸面红圈（{7-budget} 步），取消本次瞄准。",detail=True)
+                return cancelled(True)
+            if ret is not None and math.hypot(ret.cx-old[0],ret.cy-old[1])>=6:
+                break
+        if ret is None:
+            # Wait for a fresh frame without stacking movements. An unseen
+            # point is not evidence of a safe cancellation.
+            if not budget:break
+            runtime.sleep(.05)
+            if runtime.stopped:return stopped()
+            fr=runtime.capture()
+            if fr is None or runtime.stopped:return stopped()
+            ret=detect(fr,None)
+            evidence.last_frame=fr
+            evidence.last_ret=ret
+            if ret is not None and ret.state=='red':
+                evidence.record_red(fr,ret)
+                return cancelled(True)
+            if ret is None:break
+        stalled=stalled+1 if math.hypot(ret.cx-old[0],ret.cy-old[1])<6 else 0
+        if stalled>=2:break
+    runtime.log("未确认岸面红圈，检查鱼线是否确实入水。",detail=True)
+    return cancelled(False)
+
+
+# Based on the shipped 0.2.6-beta.6 verified aim loop with only local pond hooks.
+from maapetit.agent.coastal_vision import (
+    AimResult,
+    COASTAL_FISH_MAX_Y,
+    CastReticle,
+    CoastalAdaptiveTracker,
+    FishShadow,
+    _AimEvidence,
+    _AimPhase,
+    _ApproachTarget,
+    _AwaitingTarget,
+    _CAST_AIM_STEP_SETTLE_S,
+    _CAST_CHUNK_GAP_S,
+    _CAST_DIRECT_DRIFT_PX,
+    _CAST_DIRECT_MAX_SAMPLES,
+    _CAST_DIRECT_MIN_DISTANCE,
+    _CAST_DIRECT_NEAR_PX,
+    _CAST_DIRECT_SAMPLE_GAP_S,
+    _CAST_DIRECT_SETTLE_S,
+    _CAST_RESPONSE_TIMEOUT_S,
+    _CAST_TARGET_HIT_RADIUS,
+    _CAST_TARGET_SNAP_RADIUS,
+    _CastResponse,
+    _DirectHitConfirmed,
+    _ExitHitLocked,
+    _ExitNeedCancelPull,
+    _ExitStaminaExhausted,
+    _ExitUserStopped,
+    _LoopExit,
+    _MicroProbing,
+    _RecheckContinue,
+    _ReleaseCancelled,
+    _ReleaseCastNow,
+    _ReleasePlan,
+    _ReleaseStamina,
+    _ReleaseStopped,
+    _ReticleServo,
+    _SteeringMove,
+    _TrackedFish,
+    _compute_steering_step,
+    _confirm_direct_hit,
+    _confirm_verified_hit,
+    _phase_first_live_snap,
+    _phase_target,
+    _refresh_phase_from_scan,
+    _settle_cancelled_release,
+    _update_clamp_state,
+    debug_hud,
+    detect_fish_shadows,
+    detect_runtime_reticle,
+    normalize_fish_target_quality,
+    segment_open_ocean,
+)
+
+def pond_aim_and_cast_reticle(
+    runtime: RuntimeProtocol,
+    adapter: ForegroundInputProtocol,
+    coastal: CoastalVisionProtocol,
+    fishing_vision: FishingVisionProtocol,
+    *,
+    mode: str = "strict",
+    initial_target: FishShadow | None = None,
+    ocean_side: str | None = None,
+    fallback_hold_s: float = 0.35,
+    timeout_s: float = 4.5,
+    target_quality: str = "all",
+    fish_detector: Callable[[Frame], list[FishShadow]] | None = None,
+    cancel_direction: str | None = None,
+    tracker: CoastalAdaptiveTracker | None = None,
+    abort_check: Callable[[Frame, CastReticle | None], str | None] | None = None,
+    verify_fish_before_release: bool = False,
+    predictive_lead: bool = True,
+    direct_first_move: bool = False,
+    unhide_upward_on_miss: bool = False,
+    pond_segment=None,
+) -> AimResult:
+    """Hold Left Mouse Button and closed-loop steer the cast reticle onto a fish until solid HIT.
+
+    - While holding LMB, the camera locks in place and mouse deltas move the 2D cast reticle.
+    - With predictive lead enabled, uses live fish velocity to lead the target by up to 42 px.
+    - Coastal patrol rechecks a solid ring before release, nudges once toward a visible
+      off-center fish and rechecks again. A persistent solid ring can still confirm a
+      fish hidden by its glow.
+    - `mode="strict"`: Servos onto `initial_target` (or live deep-water fish); fast-fails if
+      the reticle covers the candidate without turning solid (proving it is not a real fish)
+      or hits max cast radius, then drags onto dry land (`red`) before release to cancel cleanly.
+
+    All `relative_camera()` calls here pass `humanize=False`: this is a tight per-frame
+    proportional closed loop against `timeout_s`, and stacking humanized sub-stepping on top
+    of its own corrections would slow convergence and risk timing out the aim.
+    """
+    from maapetit.agent.fishing_vision import CENTER_TOAST_ROI, NO_STAMINA_KEYWORDS, set_left_hold
+    from maapetit.agent.navigation.controller import relative_camera
+    from maapetit.agent.task_control import task_time
+
+    if mode != "strict":
+        raise ValueError(f"Unsupported fishing aim mode: {mode}")
+    track_coastal_target = initial_target is not None and (
+        ocean_side in ("left", "right") or direct_first_move
+    )
+    # Bridge fishing also uses strict mode without opting into direct_first_move.
+    # Coastal and inland-lake patrol opt in, and only the first steering tick may
+    # use the new locked-camera position.
+    trace_approach = direct_first_move and track_coastal_target
+    direct_pending = trace_approach
+    settling = False
+    response = _CastResponse(deadline=0.0, near=False)
+    retry_used = False
+    retrying = False
+    retry_pixels: Frame | None = None
+    settle_count = 0
+    previous_sample: CastReticle | None = None
+    previous_pixels: Frame | None = None
+    quality_policy = normalize_fish_target_quality(target_quality)
+    adapter.release()
+    adapter.check()
+
+    init_now = task_time.monotonic()
+    active_tracker = tracker if tracker is not None else CoastalAdaptiveTracker()
+    evidence = _AimEvidence(last_frame=runtime.capture())
+    servo = _ReticleServo(active_tracker, runtime.capture_vertical_scale, flick=trace_approach)
+    if trace_approach and not active_tracker.allow_flick():
+        direct_pending = False
+        runtime.log("连续两次首段过冲，本次改用分段瞄准。", detail=True)
+    phase: _AimPhase = (
+        _ApproachTarget(target=_TrackedFish.from_initial(initial_target, init_now))
+        if initial_target is not None
+        else _AwaitingTarget()
+    )
+    cached_ocean: Frame | None = None
+    missing_ret_streak = 0
+    center_nudges_done = 0
+
+    def _detect_reticle(img: Frame, hint: tuple[int, int] | None = None) -> CastReticle | None:
+        return detect_runtime_reticle(coastal, runtime, img, hint_xy=hint)
+
+    def _scan_fish(
+        img: Frame,
+        exclude_xy: tuple[float, float] | None,
+        first_live_snap: bool,
+    ) -> list[FishShadow]:
+        nonlocal cached_ocean
+        if fish_detector is not None:
+            fishes = fish_detector(img)
+            if exclude_xy is not None and not first_live_snap:
+                return [f for f in fishes if abs(f.cx - exclude_xy[0]) > 72.0 or abs(f.cy - exclude_xy[1]) > 50.0]
+            return fishes
+        if cached_ocean is None:
+            cached_ocean = segment_open_ocean(img, tracker=active_tracker)
+        return detect_fish_shadows(
+            img,
+            ocean_mask=cached_ocean,
+            tracker=active_tracker,
+            max_y=COASTAL_FISH_MAX_Y if track_coastal_target or verify_fish_before_release else 575,
+            exclude_xy=None if track_coastal_target and first_live_snap else exclude_xy,
+        )
+
+    plan: _ReleasePlan
+    set_left_hold(adapter, True, allow_background=False)
+    try:
+        runtime.sleep(max(0.18, min(0.25, fallback_hold_s)))
+        aim_started_at = task_time.monotonic()
+        aim_deadline = aim_started_at + timeout_s
+        loop_exit: _LoopExit | None = None
+
+        while task_time.monotonic() < aim_deadline and not runtime.stopped:
+            adapter.check()
+            frame = runtime.capture()
+            now_t = task_time.monotonic()
+            evidence.last_frame = frame
+            evidence.last_aim_frame = frame
+
+            hint=None if missing_ret_streak > 0 or retry_pixels is not None else servo.predict_hint()
+            # After a failed global pass, let the native full-resolution templates
+            # try the previous confirmed position first. They still require the same
+            # shape, ring state and release recheck. No cached hit is ever reused.
+            if pond_segment is not None and retry_pixels is None and missing_ret_streak in (1,3,5):
+                hint=evidence.drop_xy or servo.predict_hint()
+                if hint is None:
+                    checkpoint=_phase_target(phase)
+                    if checkpoint is not None:
+                        hint=(round(checkpoint.x),round(checkpoint.y))
+            ret = _detect_reticle(frame, hint)
+            evidence.last_ret = ret
+            if abort_check is not None:
+                abort_reason = abort_check(frame, ret)
+                if abort_reason:
+                    loop_exit = _ExitNeedCancelPull(
+                        reason=str(abort_reason),
+                        abort_triggered=True,
+                        target=_phase_target(phase),
+                    )
+                    break
+            if ret is None:
+                missing_ret_streak += 1
+                max_missing = 7 if unhide_upward_on_miss else 6
+                if debug_hud.is_active():
+                    debug_hud.update_fishing(
+                        phase="aiming",
+                        phase_label="闭环瞄准中",
+                        detail=f"未识别到抛竿指示器 ({missing_ret_streak}/{max_missing})",
+                        timer_label="瞄准超时",
+                        elapsed_s=max(0.0, now_t - aim_started_at),
+                        timeout_s=timeout_s,
+                        fish_shadow={
+                            "state": "aiming",
+                            "reticle_state": "missing",
+                        },
+                    )
+                # Only run OCR for zero-stamina toast when reticle failed to appear
+                # (keeps the active aiming loop running at ~10-12 FPS instead of ~1.8 FPS).
+                if missing_ret_streak == 2:
+                    if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True) is not None:
+                        loop_exit = _ExitStaminaExhausted(frame=frame)
+                        break
+                # On sunken inland ponds, the initial reticle can spawn tucked beneath the overhanging
+                # grass cliff lip at the bottom edge of the pond; nudging the reticle upward reveals it.
+                if (pond_segment is not None and unhide_upward_on_miss and settling
+                    and missing_ret_streak == 4 and task_time.monotonic() >= response.deadline
+                    and not runtime.stopped):
+                    runtime.log("首段抛竿落点暂失，清除旧位移，重新定位鱼影。",detail=True)
+                    servo.clear_history()
+                    trace_approach = direct_first_move and track_coastal_target
+                    settling=False
+                    previous_pixels=previous_sample=None
+                    response=_CastResponse(deadline=0.,near=False)
+                if unhide_upward_on_miss and not settling and missing_ret_streak in (2, 3, 4):
+                    if missing_ret_streak == 2:
+                        runtime.log("未识别到抛竿落点，疑似被岸边草地遮挡，尝试上移落点显露。", detail=True)
+                    relative_camera(runtime.controller, 0, -240, humanize=False)
+                    runtime.sleep(0.09)
+                    continue
+                if missing_ret_streak >= max_missing:
+                    runtime.log("按住抛竿后未识别到抛竿落点指示器，取消本次瞄准。", detail=True)
+                    loop_exit = _ExitNeedCancelPull(
+                        reason="no_reticle",
+                        abort_triggered=False,
+                        target=_phase_target(phase),
+                    )
+                    break
+                runtime.sleep(0.07)
+                continue
+
+            missing_ret_streak = 0
+            cur_target = _phase_target(phase)
+            if debug_hud.is_active():
+                debug_hud.update_fishing(
+                    phase="aiming",
+                    phase_label="闭环瞄准中",
+                    detail=f"落点 {ret.state} ({ret.cx},{ret.cy}) cov={getattr(ret, 'coverage', 0.0):.2f} tr={getattr(ret, 'transitions', 0)}",
+                    timer_label="瞄准超时",
+                    elapsed_s=max(0.0, now_t - aim_started_at),
+                    timeout_s=timeout_s,
+                    fish_shadow={
+                        "state": "locked" if ret.state == "hit" else "aiming",
+                        "x": int(round(cur_target.x)) if cur_target is not None else None,
+                        "y": int(round(cur_target.y)) if cur_target is not None else None,
+                        "reticle_state": str(ret.state),
+                        "reticle_xy": [int(ret.cx), int(ret.cy)],
+                    },
+                    force=ret.state == "hit",
+                )
+
+            evidence.observe_reticle(frame, ret)
+
+            # Wait for actual reticle motion, even when the game renders fresh
+            # scenery. Never stack compensation on an unacknowledged command.
+            retry_now = False
+            if trace_approach and ret.state != "hit" and servo.awaiting_response(ret, near=response.near):
+                response.observe(frame)
+                # Wait the full window on slow or stale captures. A refreshed,
+                # stationary reticle permits the normal limited retry earlier.
+                stalled = (pond_segment is not None and not settling and response.frame_updated
+                           and response.samples>=4 and servo.is_clamped(ret)
+                           and not (cur_target is not None and cur_target.is_gold))
+                if now_t < response.deadline - (.105 if stalled else 0.):
+                    delay=_CAST_DIRECT_SAMPLE_GAP_S
+                    if pond_segment is not None and response.frame_updated:
+                        delay=max(.018,delay-max(0.,task_time.monotonic()-now_t))
+                    runtime.sleep(delay)
+                    continue
+                detail = servo.response_detail(ret, response.samples)
+                if settling or retry_used or ret.state != "miss":
+                    reason = "out_of_range" if response.frame_updated and servo.is_clamped(ret) else "timeout"
+                    runtime.log(f"落点未响应移动，取消本次瞄准（{reason}）：{detail}。", detail=True)
+                    loop_exit = _ExitNeedCancelPull(reason=reason, abort_triggered=False, target=cur_target)
+                    break
+                # One extra observation, without a predicted position hint. Do not
+                # replay an old delta: rescan the target and recompute the correction.
+                if retry_pixels is None:
+                    runtime.log(f"纠偏响应不足，复测落点：{detail}。", detail=True)
+                    retry_pixels = frame[::16, ::16].copy()
+                    runtime.sleep(_CAST_AIM_STEP_SETTLE_S)
+                    continue
+                if np.array_equal(retry_pixels, frame[::16, ::16]):
+                    runtime.log(f"纠偏复测画面未更新，取消本次瞄准：{detail}。", detail=True)
+                    loop_exit = _ExitNeedCancelPull(reason="timeout", abort_triggered=False, target=cur_target)
+                    break
+                retry_used = retry_now = True
+                servo.clear_history()
+                if isinstance(phase, _MicroProbing):
+                    phase = _ApproachTarget(target=phase.target)
+                runtime.log(f"纠偏复测仍未响应，重新定位后限幅重试：{detail}。", detail=True)
+            retry_pixels = None
+
+            # Observe the long move before calibrating or issuing a second input.
+            # Re-enter the normal loop to preserve the deadline and stop checks.
+            if settling and cur_target is not None:
+                gap = math.hypot(ret.cx - cur_target.x, ret.cy - cur_target.y)
+                settle_count += 1
+                previous = previous_sample
+                drift = math.hypot(ret.cx - previous.cx, ret.cy - previous.cy) if previous else 0.0
+                # Copy a small frame sample; some backends reuse their capture buffer.
+                pixels = frame[::16, ::16]
+                duplicate = previous_pixels is not None and drift == 0 and np.array_equal(previous_pixels, pixels)
+                moving = drift > _CAST_DIRECT_DRIFT_PX
+                observe = ret.state != "hit" and (previous is None or moving or duplicate)
+                status = "重复画面" if duplicate else "继续观察" if observe else "结束观察"
+                runtime.log(
+                    f"首段复测：落点 {ret.state} ({ret.cx},{ret.cy})，距目标 {gap:.0f}px，"
+                    f"帧间位移 {drift:.0f}px，{status}。", detail=True,
+                )
+                if observe:
+                    if settle_count >= _CAST_DIRECT_MAX_SAMPLES:
+                        runtime.log("首段落点持续移动或画面未更新，取消本次抛竿。", detail=True)
+                        loop_exit = _ExitNeedCancelPull(reason="timeout", abort_triggered=False, target=cur_target)
+                        break
+                    previous_sample = ret
+                    previous_pixels = pixels.copy()
+                    near_or_moving = gap <= _CAST_DIRECT_NEAR_PX or moving
+                    dwell=_CAST_AIM_STEP_SETTLE_S if near_or_moving else _CAST_DIRECT_SAMPLE_GAP_S
+                    if pond_segment is not None and not duplicate and not cur_target.is_gold:
+                        dwell=max(.018,dwell-max(0.,task_time.monotonic()-now_t))
+                    runtime.sleep(dwell)
+                    continue
+                if moving or duplicate:
+                    servo.clear_history()
+                active_tracker.record_flick_result(
+                    overshot=ret.state != "hit" and servo.crossed_target(ret, cur_target),
+                )
+
+            # Calibrate before processing a solid lock, including single-step hits.
+            before_gain = (servo.gain_x, servo.gain_y)
+            if retrying:
+                # A late response can include both commands; never teach that as gain.
+                runtime.log(f"纠偏重试收到反馈：{servo.response_detail(ret, response.samples + 1)}。", detail=True)
+                servo.clear_history()
+                retrying = False
+            else:
+                servo.calibrate(ret, direct=settling)
+            if trace_approach and not settling and before_gain != (servo.gain_x, servo.gain_y):
+                runtime.log(
+                    f"纠偏校准：倍率 ({before_gain[0]:.2f},{before_gain[1]:.2f}) → "
+                    f"({servo.gain_x:.2f},{servo.gain_y:.2f})。", detail=True,
+                )
+            if settling:
+                runtime.log(
+                    f"首段校准：落点 ({ret.cx},{ret.cy})，更新后倍率 ({servo.gain_x:.2f},{servo.gain_y:.2f})。",
+                    detail=True,
+                )
+            settling = False
+
+            # Gate incidental gold-target hits before the final release check. Ordinary casts
+            # must not be gated against pre-aim coordinates: holding LMB shifts the camera
+            # by ~70-190 px, and the game's solid ring can lock well off the fish center.
+            hit_allowed = True
+            if (
+                cur_target is not None
+                and (quality_policy == "gold_only" or cur_target.is_gold)
+                and math.hypot(ret.cx - cur_target.x, ret.cy - cur_target.y)
+                > (_CAST_TARGET_SNAP_RADIUS if cur_target.first_live_snap else _CAST_TARGET_HIT_RADIUS)
+            ):
+                hit_allowed = False
+
+            if ret.state == "hit":
+                direct_pending = False
+            rechecked = False
+            if ret.state == "hit" and hit_allowed and verify_fish_before_release:
+                rechecked = True
+                recheck_res = _confirm_verified_hit(
+                    ret=ret,
+                    phase=phase,
+                    now_t=now_t,
+                    aim_deadline=aim_deadline,
+                    center_nudges_done=center_nudges_done,
+                    quality_policy=quality_policy,
+                    runtime=runtime,
+                    servo=servo,
+                    evidence=evidence,
+                    detect_reticle=_detect_reticle,
+                    scan_fish=_scan_fish,
+                    abort_check=abort_check,
+                    move_fn=relative_camera,
+                    monotonic_fn=task_time.monotonic,
+                )
+                if not isinstance(recheck_res, _RecheckContinue):
+                    loop_exit = recheck_res
+                    break
+                phase = recheck_res.phase
+                now_t = recheck_res.now_t
+                if recheck_res.center_nudge_used:
+                    center_nudges_done += 1
+                    if trace_approach:
+                        response = _CastResponse(task_time.monotonic() + _CAST_RESPONSE_TIMEOUT_S, near=True)
+                if recheck_res.sleep_s is not None:
+                    runtime.sleep(recheck_res.sleep_s)
+                    continue
+                if recheck_res.ret is None:
+                    continue
+                ret = recheck_res.ret
+
+            elif ret.state == "hit" and hit_allowed:
+                direct_res = _confirm_direct_hit(
+                    frame=frame,
+                    ret=ret,
+                    cur_target=cur_target,
+                    now_t=now_t,
+                    track_coastal_target=track_coastal_target,
+                    center_nudges_done=center_nudges_done,
+                    runtime=runtime,
+                    servo=servo,
+                    evidence=evidence,
+                    detect_reticle=_detect_reticle,
+                    move_fn=relative_camera,
+                )
+                if direct_res.center_nudge_used:
+                    center_nudges_done += 1
+                if isinstance(direct_res, _DirectHitConfirmed):
+                    loop_exit = direct_res.exit_state
+                    break
+                continue
+
+            # Refresh visible open-water fish shadows & estimate 2D swimming velocity on static camera.
+            # Cache ocean_mask once on the locked aiming camera (~3x faster loop) and mask out the
+            # active cast reticle itself so its glowing ring/halo on dark night water is never
+            # self-detected as a moving fish shadow.
+            if not rechecked:
+                ret_exclude = (float(ret.cx), float(ret.cy)) if ret.state in ("hit", "miss") else None
+                all_fishes = _scan_fish(frame, ret_exclude, _phase_first_live_snap(phase))
+                phase = _refresh_phase_from_scan(
+                    phase,
+                    ret,
+                    all_fishes,
+                    now_t,
+                    track_coastal_target=track_coastal_target,
+                    quality_policy=quality_policy,
+                    runtime=runtime,
+                )
+
+            clamp_outcome = _update_clamp_state(phase, ret, servo, runtime=runtime)
+            if isinstance(clamp_outcome, _ExitNeedCancelPull):
+                loop_exit = clamp_outcome
+                break
+            phase = clamp_outcome
+
+            step_outcome = _compute_steering_step(
+                phase,
+                ret,
+                servo,
+                predictive_lead=predictive_lead,
+                evidence=evidence,
+                runtime=runtime,
+                direct_first_move=direct_pending,
+            )
+            direct_pending = False
+            if not isinstance(step_outcome, _SteeringMove):
+                loop_exit = step_outcome
+                break
+            phase = step_outcome.phase
+            move_delta = step_outcome.move
+            if move_delta is None:
+                continue
+
+            near_correction = False
+            if trace_approach and isinstance(phase, (_ApproachTarget, _MicroProbing)):
+                target = phase.target
+                near_correction = not step_outcome.direct and math.hypot(
+                    target.x - ret.cx, target.y - ret.cy,
+                ) <= _CAST_DIRECT_MIN_DISTANCE
+                if retry_now:
+                    # A stale target inside the micro-probe radius must not cause a new
+                    # outward sweep. Retry only toward the refreshed target center.
+                    if isinstance(phase, _MicroProbing):
+                        move_delta = servo.approach_move(
+                            ret, target.x, target.y, math.hypot(target.x - ret.cx, target.y - ret.cy), center=True,
+                        )
+                        phase = replace(phase, step=0)
+                    move_delta = (round(move_delta[0] * 0.5), round(move_delta[1] * 0.5))
+                    if move_delta == (0, 0):
+                        loop_exit = _ExitNeedCancelPull(reason="timeout", abort_triggered=False, target=target)
+                        break
+                    retrying = True
+                reason = "首段直达" if step_outcome.direct else "闭环纠偏"
+                if isinstance(phase, _MicroProbing):
+                    reason = "微扫" if phase.step else "收心纠偏"
+                runtime.log(
+                    f"瞄准[{reason}] 落点 {ret.state} ({ret.cx},{ret.cy})，鱼影 ({target.x:.0f},{target.y:.0f})，"
+                    f"距离 {math.hypot(target.x - ret.cx, target.y - ret.cy):.0f}px，"
+                    f"输入 {move_delta}，倍率 ({servo.gain_x:.2f},{servo.gain_y:.2f})。", detail=True,
+                )
+            servo.send_split(
+                runtime.controller, ret, move_delta[0], move_delta[1], move_fn=relative_camera,
+                between_chunks=(lambda: runtime.sleep(_CAST_CHUNK_GAP_S)) if step_outcome.direct else None,
+            )
+            if trace_approach:
+                response = _CastResponse(task_time.monotonic() + _CAST_RESPONSE_TIMEOUT_S, near=near_correction)
+            settling = step_outcome.direct
+            runtime.sleep(_CAST_DIRECT_SETTLE_S if settling else _CAST_AIM_STEP_SETTLE_S)
+
+        if loop_exit is None:
+            if runtime.stopped:
+                loop_exit = _ExitUserStopped(frame=evidence.last_frame)
+            else:
+                best = evidence.best_ring_diag
+                runtime.log(
+                    f"闭环瞄准超时未触发实线命中（最佳 cov={best[0]:.2f}, tr={best[1]}, ib={best[2]}），取消本次抛竿。",
+                    detail=True,
+                )
+                loop_exit = _ExitNeedCancelPull(
+                    reason="timeout",
+                    abort_triggered=False,
+                    target=_phase_target(phase),
+                )
+
+        if isinstance(loop_exit, _ExitStaminaExhausted):
+            plan = _ReleaseStamina(frame=loop_exit.frame)
+        elif isinstance(loop_exit, _ExitUserStopped):
+            plan = _ReleaseStopped(frame=loop_exit.frame)
+        elif runtime.stopped:
+            plan = _ReleaseStopped(frame=evidence.last_frame)
+        elif isinstance(loop_exit, _ExitHitLocked):
+            plan = _ReleaseCastNow(kind="hit_cast", frame=loop_exit.aim_frame, target=loop_exit.target)
+        else:
+            plan = _cancel_pond_cast(
+                loop_exit, pond_segment=pond_segment,
+                runtime=runtime,
+                servo=servo,
+                evidence=evidence,
+                detect_reticle=_detect_reticle,
+                move_fn=relative_camera,
+                ocean_side=ocean_side,
+                cancel_direction=cancel_direction,
+                verify_fish_before_release=verify_fish_before_release,
+                quality_policy=quality_policy,
+                track_coastal_target=track_coastal_target,
+            )
+    finally:
+        set_left_hold(adapter, False, allow_background=False)
+
+    if isinstance(plan, _ReleaseStamina):
+        return AimResult("stamina", plan.frame, None)
+    if isinstance(plan, _ReleaseStopped) or runtime.stopped:
+        return AimResult("stopped", evidence.last_frame, evidence.drop_xy)
+    if isinstance(plan, _ReleaseCancelled):
+        return _settle_cancelled_release(
+            plan,
+            runtime=runtime,
+            adapter=adapter,
+            fishing_vision=fishing_vision,
+            evidence=evidence,
+            monotonic_fn=task_time.monotonic,
+        )
+
+    return evidence.build_result(
+        plan.kind,
+        plan.frame,
+        cancel_reason=None,
+        target=plan.target,
+        clear_target_source=plan.clear_target_source,
+    )

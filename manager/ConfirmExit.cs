@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,7 +13,7 @@ namespace SuAutoFish {
     // installation click, nor UAC authorization mean consent to terminate.
     internal static Window Create(Window owner,string operation,string exe,int[] ids) {
       Window alert;
-      alert=(Window)Application.LoadComponent(new Uri("/SuAutoFish-0.1.4;component/StopPrompt.xaml",UriKind.Relative));
+      alert=(Window)Application.LoadComponent(new Uri("/SuAutoFish-0.1.7;component/StopPrompt.xaml",UriKind.Relative));
       if(owner!=null && owner.IsVisible) {
         alert.Owner=owner;
         alert.WindowStartupLocation=WindowStartupLocation.CenterOwner;

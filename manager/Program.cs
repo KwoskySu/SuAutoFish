@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -25,9 +25,10 @@ using MessageBox=System.Windows.MessageBox;
 
 [assembly: AssemblyTitle("SuAutoFish 插件管理器")]
 [assembly: AssemblyDescription("MaaPetit 鱼塘钓鱼二次修改版 · 离线安装与还原工具")]
-[assembly: AssemblyProduct("SuAutoFish 0.1.4")]
-[assembly: AssemblyVersion("0.1.4.0")]
-[assembly: AssemblyFileVersion("0.1.4.0")]
+[assembly: AssemblyProduct("SuAutoFish 0.1.7")]
+[assembly: AssemblyVersion("0.1.7.0")]
+[assembly: AssemblyFileVersion("0.1.7.0")]
+[assembly: AssemblyInformationalVersion("0.1.7-Praxidike")]
 [assembly: AssemblyCompany("SuAutoFish")]
 
 namespace SuAutoFish {
@@ -62,7 +63,7 @@ namespace SuAutoFish {
     }
     public Manager(string initial,bool preview=false){
       rendering=preview;
-      Window=(Window)Application.LoadComponent(new Uri("/SuAutoFish-0.1.4;component/Manager.xaml",UriKind.Relative));
+      Window=(Window)Application.LoadComponent(new Uri("/SuAutoFish-0.1.7;component/Manager.xaml",UriKind.Relative));
       var avatar=ImageFile("avatar.png");
       Node<Border>("Avatar").Background=Art(avatar);Window.Icon=avatar;
       night=ImageFile("stars.png");day=ImageFile("meadow.png");
@@ -216,16 +217,22 @@ namespace SuAutoFish {
       string folder=report.Root;
       bool requested=install&&Node<CheckBox>("PauseUpdates").IsChecked==true;
       bool settingOnly=install&&!overwrite&&report.State==Mode.Installed;
+      if(install&&!settingOnly&&!WarningDialogs.ConfirmAll(Window)){
+        Text("State").Text="已取消";
+        Text("Hint").Text="未完成安装前警示确认，操作已取消。";
+        return;
+      }
       SetBusy(true);Text("State").Text=overwrite?"等待覆盖确认":install?"正在安装":"正在卸载";
       try {
         var result=await Task.Run(()=>{
           try{
-            return Program.Manage(folder,install,overwrite,requested,Window,(n,s)=>Window.Dispatcher.Invoke(()=>ReportProgress(n,s)));
+            return Program.Manage(folder,install,overwrite,requested,Window,(n,s)=>Window.Dispatcher.Invoke(()=>ReportProgress(n,s)),install&&!settingOnly);
           }catch(UnauthorizedAccessException){
             if(new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))throw;
             Window.Dispatcher.Invoke(()=>ReportProgress(14,"需要 Windows 授权。强制停止将另行确认。"));
             var op=overwrite?"--overwrite":install?"--install":"--uninstall";
             if(install)op+=requested?" --pause-updates":" --resume-updates";
+            if(install&&!settingOnly)op+=" --warnings-accepted";
             var start=new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,op+" --target \""+folder+"\""){
               UseShellExecute=true,Verb="runas"
             };
@@ -253,11 +260,13 @@ namespace SuAutoFish {
     static bool ConfirmReplace(Window owner,string root) {
       if(!Environment.UserInteractive)return false;
       if(owner!=null&&!owner.Dispatcher.CheckAccess())return owner.Dispatcher.Invoke(()=>ConfirmReplace(owner,root));
-      var conflicts=Engine.ProfileFor(root).Parts.Where(x=>!x.Allowed(Engine.Hash(Engine.FileAt(root,x.Name))))
+      var prof=Engine.ProfileFor(root);
+      if(prof==null)throw new IOException("仅支持 MaaPetit 0.2.6-beta.8 版本安装插件，非该版本不允许操作（不提供全量安装）。");
+      var conflicts=prof.Parts.Where(x=>!x.Allowed(Engine.Hash(Engine.FileAt(root,x.Name))))
         .Select(x=>x.Name).ToArray();
       string summary=conflicts.Length==0?"将重新写入 SuAutoFish 桌面程序和鱼塘组件。":
           "同时还原以下冲突文件（其他插件对此处的修改将被替换）\n"+String.Join("\n",conflicts);
-      string warning="覆盖安装 SuAutoFish 0.1.4\n"+root+"\n\n"+summary+
+      string warning="覆盖安装 SuAutoFish 0.1.7\n"+root+"\n\n"+summary+
         "\n\n写入前，原文件会备份到安装目录中的 SuAutoFish-backups。自动流和历史渔获将保留。"+
         "\n如需停止正在运行的 MaaPetit，将另行请求确认。\n\n确认覆盖安装？";
       return (owner==null?MessageBox.Show(warning,"SuAutoFish · 覆盖安装",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No):
@@ -271,12 +280,15 @@ namespace SuAutoFish {
       return (owner==null?MessageBox.Show(note,title,MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No):
         MessageBox.Show(owner,note,title,MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No))==MessageBoxResult.Yes;
     }
-    internal static Report Manage(string path,bool install,bool overwrite,bool? pause,Window owner,Action<int,string> status) {
+    internal static Report Manage(string path,bool install,bool overwrite,bool? pause,Window owner,Action<int,string> status,bool warningsAccepted=false) {
       var info=Engine.Inspect(path);
       if(info.State==Mode.Unsupported||info.State==Mode.NotFound)throw new IOException(info.Detail);
       if(info.State==Mode.Repair&&!overwrite)throw new IOException(info.Detail);
       bool requested=install&&(pause??info.Paused);
       if(!overwrite&&(install&&info.State==Mode.Installed&&info.Paused==requested || !install&&info.State==Mode.Clean))return info;
+      if(install&&!(info.State==Mode.Installed&&!overwrite)&&!warningsAccepted){
+        if(!WarningDialogs.ConfirmAll(owner))throw new OperationCanceledException();
+      }
       if(requested&&!info.Paused&&!ConfirmPause(owner,info.Root))throw new OperationCanceledException();
       string op=overwrite?"覆盖安装":info.State==Mode.Installed&&install?"应用设置":install?(info.State==Mode.Upgrade?"更新":"安装"):"卸载";
       status(2,"检查安装文件和正在运行的客户端…");
@@ -295,6 +307,13 @@ namespace SuAutoFish {
       if(Console.IsOutputRedirected)try{Console.OutputEncoding=new System.Text.UTF8Encoding(false);}catch{}
       if(args.Length==1&&!args[0].StartsWith("--"))args=new[]{"--target",args[0]};
       bool? pause=null;
+      bool warningsAccepted=false;
+      var cleaned=new List<string>();
+      foreach(var arg in args){
+        if(arg=="--warnings-accepted"){warningsAccepted=true;continue;}
+        cleaned.Add(arg);
+      }
+      args=cleaned.ToArray();
       if(args.Length==4&&(args[0]=="--install"||args[0]=="--overwrite")&&
          (args[1]=="--pause-updates"||args[1]=="--resume-updates")&&args[2]=="--target"){
         pause=args[1]=="--pause-updates";
@@ -312,7 +331,7 @@ namespace SuAutoFish {
         if(status||install||remove){
           if(args.Length!=3||args[1]!="--target"||String.IsNullOrWhiteSpace(folder)||
              !(args[0]=="--install"||args[0]=="--uninstall"||overwrite||args[0]=="--status"))return 7;
-          var r=status?Engine.Inspect(folder):Manage(folder,install,overwrite,pause,null,(n,msg)=>Console.WriteLine(n+" "+msg));
+          var r=status?Engine.Inspect(folder):Manage(folder,install,overwrite,pause,null,(n,msg)=>Console.WriteLine(n+" "+msg),warningsAccepted);
           Console.WriteLine(r.State.ToString()+" "+r.Different+(r.Paused?" updates-paused":""));
           if(status)return r.State==Mode.Installed?0:r.State==Mode.Clean?10:r.State==Mode.Upgrade?11:12;
           return r.State==(install?Mode.Installed:Mode.Clean)?0:3;

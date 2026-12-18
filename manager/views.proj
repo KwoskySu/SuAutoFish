@@ -11,13 +11,13 @@
   </ItemGroup>
   <Target Name="CompileViews">
     <MakeDir Directories="$(OutPath)"/>
-    <MarkupCompilePass1 AssemblyName="SuAutoFish-0.1.4" Language="C#" LanguageSourceExtension=".cs"
+    <MarkupCompilePass1 AssemblyName="SuAutoFish-0.1.7" Language="C#" LanguageSourceExtension=".cs"
       RootNamespace="SuAutoFish" OutputPath="$(OutPath)" PageMarkup="@(Views)" References="@(Framework)"
       AlwaysCompileMarkupFilesInSeparateDomain="true" OutputType="WinExe" HostInBrowser="false">
       <Output TaskParameter="GeneratedBamlFiles" ItemName="Generated"/>
     </MarkupCompilePass1>
     <ItemGroup><BinaryView Include="$(OutPath)Manager.baml;$(OutPath)StopPrompt.baml"/></ItemGroup>
-    <ResourcesGenerator ResourceFiles="@(BinaryView)" OutputPath="$(OutPath)" OutputResourcesFile="$(OutPath)SuAutoFish-0.1.4.g.resources"/>
+    <ResourcesGenerator ResourceFiles="@(BinaryView)" OutputPath="$(OutPath)" OutputResourcesFile="$(OutPath)SuAutoFish-0.1.7.g.resources"/>
   </Target>
 </Project>
 

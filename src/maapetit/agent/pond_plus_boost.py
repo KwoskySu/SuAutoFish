@@ -8,6 +8,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, wait as wait_for_futures
 import time as _perf
 from dataclasses import dataclass, field
+from collections import deque
+from contextvars import copy_context
 
 import cv2
 import numpy as np
@@ -22,7 +24,7 @@ from maapetit.agent.pond_plus_vision import (
 )
 from maapetit.agent.task_control import task_time
 
-BUILD = "塘线 1.2.4"
+BUILD = "塘线 1.2.6"
 # No component may retain a frame or a detection across captures. Some devices recycle the frame buffer.
 @lru_cache(maxsize=1)
 def _tables():
@@ -138,6 +140,7 @@ class PondModels:
         self.pair_count=0
         self.water_only_count=0
         self.pair_seconds=0.
+        self._backend_meta=None
         self._build()
         if optimized_gpu:
             devices=[_backend(m) for m in (self.seg,self.fish)]
@@ -178,6 +181,12 @@ class PondModels:
             self.close()
             raise
         self.backend = f"分割 {_backend(self.seg)} / 鱼影 {_backend(self.fish)}"
+        if self._backend_meta is not None:self._backend_meta["pond_backend"]=self.backend
+
+    def bind_backend(self,meta):
+        if isinstance(meta,dict):
+            self._backend_meta=meta
+            meta["pond_backend"]=self.backend
 
     @property
     def parallel(self):
@@ -257,7 +266,7 @@ class PondModels:
             started=_perf.perf_counter()
             threshold=INLAND_AI_ESCAPE_CONF_FISH if for_escape else (.235 if scout else INLAND_AI_CONF_FISH)
             try:
-                future=self._pool.submit(self.fish.detect,img,conf_fish=threshold,
+                future=self._pool.submit(copy_context().run,self.fish.detect,img,conf_fish=threshold,
                     conf_gold=INLAND_AI_CONF_GOLD,min_y=65,max_y=int(img.shape[0]),
                     player_xy=PLAYER_SCREEN_CENTER)
                 try:
@@ -303,25 +312,206 @@ class PondModels:
     def normalize(img,*,is_warm_sunset):
         return normalized_image(img,is_warm_sunset=is_warm_sunset)
 
-def ready_rank(fishes, policy, *,previous_x=None):
+def _cast_band(fish):
+    # Broad bands. No screen coordinates, images, identity or model data persist.
+    if fish.cy >= 550.:return "lower"
+    if fish.dist_to_player >= 440.:return "outer"
+    if fish.dist_to_player < 150.:return "close"
+    return "middle"
+
+
+@dataclass
+class RecoveryProbe:
+    """Only inspect a different, reachable fish during an existing cooldown."""
+    origin: tuple[float,float]
+    walked: float
+    began: float
+    until: float
+    probes: int=0
+    previous: float=-1e6
+    signature: int|None=None
+
+    def due(self,now,walk,frame):
+        if (self.probes>=2 or now<self.began+.32 or now>=self.until-.26
+                or walk-self.walked<.16 or now-self.previous<.32):
+            return False
+        signature=_fingerprint(frame)
+        if signature is None or signature==self.signature:return False
+        self.signature=signature
+        self.previous=now
+        self.probes+=1
+        return True
+
+    def candidates(self,fishes,water,zones,now,quality,ready,*,confirm=False):
+        if (not fishes or not self.began<=now<self.until+(.35 if confirm else 0.) or water is None
+                or water.shape!=(720,1280) or cv2.countNonZero(water)<10000):
+            return []
+        live=[(x,y) for x,y,end in zones if end>now]
+        if not live:return []
+        # Retain both the original and the translated exclusion, including
+        # other recent failures. No screen evidence survives a turn.
+        live.append(self.origin)
+        rare=quality=='gold_only' or (quality=='gold_priority' and any(f.is_gold for f in fishes))
+        choices=[]
+        for f in fishes:
+            if (rare and not f.is_gold) or f.dist_to_player>350 or f.peak_contrast<44:
+                continue
+            if not 275<=f.cy<=538 or not ready(f,water_mask=water):continue
+            if any(math.hypot(f.cx-x,f.cy-y)<185 for x,y in live):continue
+            x,y=round(f.cx),round(f.cy)
+            if not 8<=x<1272 or cv2.countNonZero(water[y-7:y+8,x-7:x+8])<210:continue
+            choices.append(f)
+        return choices
+
+    def same_target(self,first,second,frame):
+        signature=_fingerprint(frame)
+        return (signature is not None and signature!=self.signature and first.is_gold==second.is_gold
+                and math.hypot(first.cx-second.cx,first.cy-second.cy)<=68.)
+
+
+class ProbeReview:
+    """One observation before the fourth sweep. No controls or memory across casts."""
+    def __init__(self):
+        self.samples=deque(maxlen=3)
+        self.pending=None
+        self.used=False
+
+    def reset(self):
+        self.samples.clear()
+        self.pending=None
+
+    def observe(self,step,ret,target,now,signature):
+        if (signature is None or ret.state!='miss' or target.is_gold
+                or not 1<=step<=4 or target.first_live_snap):
+            self.reset()
+            return 'continue'
+        pos=(ret.cx,ret.cy)
+        goal=(target.x,target.y)
+        gap=math.dist(pos,goal)
+        if self.pending is not None:
+            at,last,anchor,key=self.pending
+            self.reset()
+            still=(step==4 and .035<=now-at<=.40 and signature!=key
+                   and math.dist(pos,last)<=6 and math.dist(goal,anchor)<=12
+                   and now-target.last_seen_at>=.32)
+            return 'verify' if still else 'continue'
+        if self.used:return 'continue'
+        if step==1:self.samples.clear()
+        if len(self.samples)!=step-1 or any(s[4]==signature for s in self.samples):
+            self.reset()
+            return 'continue'
+        if step<4:
+            self.samples.append((now,pos,goal,gap,signature))
+            return 'continue'
+        first=self.samples[0]
+        visible_target=now-target.last_seen_at<.32
+        if (visible_target or not .24<=now-first[0]<=1.2
+                or any(math.dist(p[2],goal)>15 for p in self.samples)
+                or max(math.dist(p[1],pos) for p in self.samples)<20
+                or min(p[3] for p in self.samples)>30
+                or gap<min(p[3] for p in self.samples)+8):
+            return 'continue'
+        self.pending=(now,pos,goal,signature)
+        self.used=True
+        return 'observe'
+
+    @staticmethod
+    def lost_target(frame,target,seg,rescue):
+        if seg is None or seg.water_px<10000 or rescue is None:return False
+        anchor=(target.x,target.y)
+        if not CastWatch._open_water(seg.water_mask,anchor):return False
+        return not any(math.dist((f.cx,f.cy),anchor)<=92 for f in rescue(frame,seg.water_mask))
+
+
+
+class CastHistory:
+    """Soft ranking only. A reachable solitary fish always remains available."""
+    def __init__(self):
+        self.results=deque(maxlen=24)
+
+    def record(self,fish,outcome,now):
+        if fish.is_gold:return
+        if outcome.status=="cancelled":
+            if outcome.cancel_reason not in {"out_of_range","red_stall","no_reticle","on_target_miss","timeout"}:
+                return
+        elif outcome.status!="hit_cast":
+            return
+        self.results.append((now,_cast_band(fish),outcome.status=="cancelled"))
+
+    def weights(self,now):
+        # Refresh on demand. Two discoveries by themselves never blacklist a band.
+        while self.results and (now-self.results[0][0]>300 or now<self.results[0][0]):
+            self.results.popleft()
+        risk={}
+        for _,key,failed in self.results:
+            risk[key]=risk.get(key,0)+(2 if failed else -1)
+        return {k:min(110.,15.*v) for k,v in risk.items() if v>=4}
+
+
+def _cast_cost(f,previous_x=None):
+    dist=float(f.dist_to_player)
+    # The bottom and outer bands often need a full cancel pull. Prefer a
+    # comparable central shadow while retaining reachable isolated targets.
+    side=(previous_x is not None and (previous_x-640.)*(f.cx-640.)<0
+          and min(abs(previous_x-640.),abs(f.cx-640.))>105.)
+    penalty=max(0.,dist-365.)*1.35+max(0.,dist-450.)*2.5
+    penalty+=max(0.,f.cy-535.)*1.95+max(0.,f.cy-605.)*1.3
+    penalty+=max(0.,160.-dist)*2.25
+    if f.cy<345 and dist>255:
+        penalty+=min(68.,(345.-f.cy)*1.15)
+    if side:penalty+=135.
+    return dist-.85*float(f.cy)+penalty
+
+
+def ready_rank(fishes, policy, *,previous_x=None,history=None,timings=None):
     """Keep every eligible fish. Prefer clear, in-reach fish and avoid unnecessary bank switches."""
+    choices=list(fishes)
+    if len(choices)<2:return choices
+    weights=history.weights(task_time.monotonic()) if history is not None else {}
+    def base(f):
+        tier=0 if policy=="gold_priority" and f.is_gold else 1
+        return tier,_cast_cost(f,previous_x),float(f.dist_to_player)
     def key(f):
-        dist=float(f.dist_to_player)
-        tier=0 if policy=='gold_priority' and f.is_gold else 1
-        # Preserve bottom-first ordering for a comparable distance. The visible
-        # band is asymmetric: the bottom corners are sometimes beyond cast range.
-        side=(previous_x is not None and (previous_x-640.)*(f.cx-640.)<0
-              and min(abs(previous_x-640.),abs(f.cx-640.))>105.)
-        penalty=max(0.,dist-365.)*1.35+max(0.,dist-450.)*2.5
-        # A fish near the bottom edge is about to leave the visible casting
-        # window. Avoid extreme edge targets if a central peer is also ready.
-        penalty+=max(0.,f.cy-598.)*2.1
-        if f.cy<345 and dist>255:
-            penalty+=min(68.,(345.-f.cy)*1.15)
-        if side:
-            penalty+=135.
-        return (tier,dist-.85*float(f.cy)+penalty,dist)
-    return sorted(fishes,key=key)
+        tier,cost,dist=base(f)
+        return tier,cost+(0. if f.is_gold else weights.get(_cast_band(f),0.)),dist
+    ranked=sorted(choices,key=key)
+    if weights and timings is not None and ranked[0] is not min(choices,key=base):
+        timings.n["history_pick"]+=1
+    return ranked
+
+
+def bank_choice(target,matched,fishes,policy,water,ready,*,timings=None):
+    """Rerank a high-risk match only against fresh, reachable same-bank alternatives."""
+    if matched is not None and (matched.is_gold or _cast_band(matched)=="middle"):
+        return matched
+    if target.is_gold or policy=="gold_only" or water is None or water.shape!=(720,1280):
+        return matched
+    if matched is None:return None
+    alternatives=[]
+    for fish in fishes:
+        if fish is matched or _cast_band(fish)!="middle" or not 265<=fish.cy<=540:
+            continue
+        if (fish.cx-640.)*(target.cx-640.)<=0 or fish.peak_contrast<40:
+            continue
+        if not ready(fish,water_mask=water):continue
+        x,y=int(round(fish.cx)),int(round(fish.cy))
+        if not 7<=x<1273 or cv2.countNonZero(water[y-6:y+7,x-6:x+7])<152:continue
+        if _cast_cost(fish, target.cx)+52<_cast_cost(matched,target.cx) or (policy=="gold_priority" and fish.is_gold):
+            alternatives.append(fish)
+    if not alternatives:return matched
+    if timings is not None:timings.n["bank_pick"]+=1
+    return ready_rank(alternatives,policy,previous_x=target.cx)[0]
+
+
+def slow_for_shadows(fishes,water,plan):
+    """Keep braking for reachable fish. Ignore only unreachable trailing shadows on a clear straight."""
+    if not fishes:return False
+    if (water is None or water.shape!=(720,1280) or not plan.found or plan.at_dead_end
+            or plan.reach_px<310 or plan.dist_to_line_px>42
+            or max(abs(plan.bearing_deg),abs(plan.preview_bearing_deg))>8):
+        return True
+    return any(f.is_gold or f.cy<486 or f.dist_to_player<=520 or abs(f.cx-640.)<370 for f in fishes)
+
 
 def edge_threshold(fish):
     # Higher, lateral fish need more room to clear a recessed bank.
@@ -417,11 +607,14 @@ class PondTracker(CoastalAdaptiveTracker):
         super().__init__()
         self.failures=0
         self._before=None
+        self.history=CastHistory()
+        self.usage=Counter()
 
     def begin_cast(self):
         self._before=(self._reticle_gain,self._reticle_samples)
 
-    def finish_cast(self,outcome):
+    def finish_cast(self,outcome,target=None):
+        if target is not None:self.history.record(target,outcome,task_time.monotonic())
         if outcome.status=='cancelled':
             self.failures+=1
             if self._before is not None and self._before[0] is not None and outcome.cancel_reason in (
@@ -440,6 +633,25 @@ class Measures:
     def add(self,key,start):
         self.seconds[key]+=max(0.0,task_time.monotonic()-start)
         self.n[key]+=1
+    window_at: float | None = None
+    previous: tuple=(0,0,0,0,0)
+
+    def report_window(self,runtime,counters,now):
+        if self.window_at is None or now<self.window_at:
+            self.window_at=now
+            self.previous=(counters.casts,counters.catches,counters.aim_cancels,counters.escaped,counters.misses)
+            return
+        elapsed=now-self.window_at
+        if elapsed<1800 or runtime.stopped:return
+        totals=(counters.casts,counters.catches,counters.aim_cancels,counters.escaped,counters.misses)
+        casts,caught,cancels,away,misses=(max(0,x-y) for x,y in zip(totals,self.previous))
+        self.previous=totals
+        self.window_at=now
+        rate=f"{caught*100/casts:.1f}%" if casts else "—"
+        runtime.log(f"巡塘分段 · 近 {elapsed/60:.1f} 分钟钓获 {caught}/{casts} 条，"
+                    f"折合 {caught*3600/elapsed:.1f} 条/小时，成功率 {rate}，"
+                    f"取消 {cancels} 次，游离 {away} 次，空竿 {misses} 次。",detail=False)
+
     def summary(self):
         labels={'turn':'掉头','bank':'靠岸','back':'回线','aim':'命中瞄准','cancel':'取消瞄准','landing':'等咬钩及收线','miss':'空竿及游离'}
         return '，'.join(f"{txt} {self.n[k]} 次/{self.seconds[k]:.1f}s" for k,txt in labels.items() if self.n[k])
@@ -1227,6 +1439,9 @@ class CastWatch:
         self.bite_at=None
         self.protect_rare=False
         self.ripple_seen=False
+        self.opening_xy=None
+        self.opening_ring=False
+        self.clear_ring_at=None
         self.next_ripple_at=1.0
         self.anchor_at=None
         self.last_probe=None
@@ -1251,6 +1466,10 @@ class CastWatch:
         self.frozen_since=None
         self.fresh_after=task_time.monotonic()+.65
         self.last_rescue=-1e6
+        self.clear_ring_at=None
+        self.near_streak=0
+        self.check_change_at=None
+        self.far_gate=None
         self.reason=''
 
     def note(self, key, msg, *, detail=True):
@@ -1265,6 +1484,8 @@ class CastWatch:
         self.away_since=None
         self.far_count=0
         self.prev_dist=None
+        self.check_change_at=None
+        self.far_gate=None
 
     def _bobber(self, frame, water):
         # Large camera jumps or another rod must not overwrite the local anchor on two frames.
@@ -1304,19 +1525,71 @@ class CastWatch:
         return cv2.countNonZero(water[y-34:y+35,x-34:x+35])>=3650
 
     def _ripple(self,frame,water,elapsed,*,early=False):
-        # No inferred reticle position can authorize a ripple. Accept a measured float
-        # within 90 px of the cast or an already confirmed stationary float.
+        # A landing splash or steady glare often fills the annulus from the very
+        # first sample. A new ring after clear water is independent evidence.
         pos=self.anchor
         if pos is None:
             sample=detect_inland_bobber(frame,water,expected_xy=self.drop) if early else self.pending
             if sample is not None and self.drop is not None and math.dist(sample,self.drop)<=90.:
                 pos=sample
-        if pos is None or not detect_inland_bobber_ripple(frame,water,pos):
+        if pos is None:
             return False
+        if not detect_inland_bobber_ripple(frame,water,pos):
+            if self.opening_ring and self.anchor is not None and not early:
+                self.clear_ring_at=elapsed
+            return False
+        if not self.protect_rare:
+            if early or (elapsed<1.60 and self.clear_ring_at is None):
+                if not self.opening_ring:
+                    self.opening_xy=pos
+                    self.counts["splash"]+=1
+                    self.opening_ring=True
+                return False
+            if self.opening_ring and self.clear_ring_at is None:
+                # One persistent ring is still the same observation, regardless
+                # of the number of different frames in the vicinity.
+                return False
         self.ripple_seen=True
         self._clear_away()
         self.blank_count=0
+        if self.opening_ring:self.counts["second_ring"]+=1
         self.note("ripple",f"浮漂周围出现水纹（{elapsed:.1f} 秒），保留本竿，继续等咬钩。")
+        return True
+
+    def _clear_departure(self,frame,water,ref,near,now,elapsed,extra):
+        """An opening ring needs sustained *positive* departure evidence to retract.
+        No time-only decision, no single blank, stale frame or uncertain float.
+        """
+        if not self.opening_ring or self.protect_rare:
+            return True
+        if (elapsed<4.65 or not self._open_water(water,ref) or near<138.
+                or self.far_count<4 or self.away_since is None or now-self.away_since<1.):
+            self.far_gate=None
+            return False
+        if self.last_near is not None and now-self.last_near<2.0:
+            self.check_change_at=self.last_near+2.
+            self.far_gate=None
+            return False
+        if self.far_gate is None:
+            self.far_gate=now
+            return False
+        if now-self.far_gate<.19:return False
+        # The camera can pan after a cast. Require a current bobber near our
+        # anchor or a previously measured drop, never a far-away candidate.
+        actual=detect_inland_bobber(frame,water,expected_xy=ref)
+        if (actual is None or math.dist(actual,ref)>35. or self.opening_xy is None
+                or math.dist(actual,self.opening_xy)>42.):
+            self.far_gate=None
+            return False
+        if self.rescue is not None:
+            weak=self.rescue(frame,water) if extra is None else extra
+            self.last_rescue=now
+            if any(math.hypot(f.cx-actual[0],f.cy-actual[1])<=112. for f in weak):
+                self._clear_away()
+                self.last_near=now
+                self.note('restored_shadow','收竿前在浮漂附近找回鱼影，继续等咬钩。')
+                return False
+        self.counts['splash_away']+=1
         return True
 
     def __call__(self, frame, now, start):
@@ -1338,6 +1611,7 @@ class CastWatch:
             idle=_fishing.is_idle_hud(self.vision,frame)
             self.idle_count=self.idle_count+1 if idle else 0
             if idle:
+                self.near_streak=0
                 self._clear_away()
                 if (self.idle_count>=3 and elapsed>=1.75 and self.vision.rod_action_ready
                     and self.vision.is_fishing_rod_equipped(frame)
@@ -1350,10 +1624,20 @@ class CastWatch:
         # Fresh samples, with shorter spacing when the target is moving away.
         # Quiet, locked casts only need periodic fish tracking. The native bite
         # icon detector still checks every frame, with priority over recovery.
-        spacing=.22 if self.far_count else (.29 if self.blank_count else .36)
+        # Bite and popup checks run before this observer on every captured frame.
+        # Throttle only the heavier fish/shore pass on a confirmed stable target.
+        steady=(self.near_streak>=3 and not self.protect_rare and self.anchor is not None
+                and self.last_near is not None and now-self.last_near<.65 and elapsed<7.0)
+        spacing=.22 if self.far_count else (.29 if self.blank_count else (.46 if steady else .36))
+        if self.check_change_at is not None and self.last_probe is not None:
+            spacing=max(.09,min(.22,self.check_change_at-self.last_probe))
+        if self.far_gate is not None:spacing=.19
         if self.last_probe is not None and now-self.last_probe<spacing:
             return False
         self.last_probe=now
+        self.check_change_at=None
+        prior_near=self.near_streak
+        self.near_streak=0
         signature=_fingerprint(frame)
         if signature is None or signature==self.last_sig:
             if self.frozen_since is None:self.frozen_since=now
@@ -1365,6 +1649,8 @@ class CastWatch:
         self.last_sig=signature
         self.frozen_since=None
         self.frames+=1
+        self.counts['watch_samples']+=1
+        if steady:self.counts['steady_samples']+=1
         water=None
         pair_owner=getattr(self.detect,"__self__",None)
         paired_hits=None
@@ -1407,15 +1693,19 @@ class CastWatch:
             radius=105.
         # Only strong evidence renews the full grace period. Uncertain hits
         # should not indefinitely reset the same stalled cast.
+        extra=None
         if (near>radius and water is not None and self.rescue is not None and age>=2.05 and now-self.last_rescue>=.75):
             self.last_rescue=now
-            extra=self.rescue(frame,water)
+            extra=list(self.rescue(frame,water))
             nearer=min((distance(h) for h in extra),default=math.inf)
             weak_limit=88. if age<7.5 else 60.
             if nearer<=weak_limit:
                 self.note('restored_shadow','常规识别暂失，二次复核在浮标附近找回鱼影。')
                 near=nearer
         if near<=radius:
+            if (self.anchor is not None and not transition and extra is None and
+                    self._open_water(water,self.anchor) and near<=60. and not self.protect_rare):
+                self.near_streak=min(4,prior_near+1)
             self._clear_away()
             self.last_near=now
             self.blank_count=0
@@ -1430,6 +1720,20 @@ class CastWatch:
             if elapsed>=3.5:
                 self.note('water_missing','水面暂时未识别，重新核对鱼竿和浮标。',detail=False)
             return False
+        # Enough water on the screen is not evidence that the drop itself
+        # is visible. A shore mask or obstruction cannot prove departure.
+        if water is not None:
+            x,y=(int(round(n)) for n in ref)
+            h,w=water.shape[:2]
+            if (x<10 or y<10 or x>=w-10 or y>=h-10 or
+                    cv2.countNonZero(water[y-10:y+11,x-10:x+11])<110):
+                self._clear_away()
+                self.blank_count=0
+                self.empty_since=None
+                if "local_water_lost" not in self.warned:
+                    self.counts["local_water_lost"]+=1
+                    self.warned.add("local_water_lost")
+                return False
         if not math.isfinite(near):
             self._clear_away()
             self.blank_count+=1
@@ -1453,6 +1757,12 @@ class CastWatch:
         self.prev_dist=near
         grace=.75 if self.protect_rare else (.43 if age>=7.5 else .60)
         if approaching or (self.last_near is not None and now-self.last_near<grace):
+            # If a previously close fish leaves abruptly, check again at
+            # the end of its grace period, not another full quiet interval.
+            if (not approaching and self.anchor is not None and near>=165.
+                    and self.last_near is not None and not self.protect_rare):
+                self.check_change_at=self.last_near+grace
+            self.far_gate=None
             self.away_since=None
             self.far_count=0
             return False
@@ -1473,6 +1783,9 @@ class CastWatch:
             limit=3.40 if self.anchor is not None else 3.85
             count,spread=3,.53
         if age>=limit and self.far_count>=count and now-self.away_since>=spread:
+            if not self._clear_departure(frame,water,ref,near,now,elapsed,extra):
+                return False
+            if self.runtime is not None and self.runtime.stopped:return False
             self.reason='away'
             self.note('away_evidence',f'连续 {self.far_count} 帧目标偏离，'
                       f'最近 {near:.0f}px，判定半径 {radius:.0f}px，'
@@ -1513,6 +1826,23 @@ def _dry_point(water, ret, side):
             if y<430:cost+=80.
             if best is None or cost<best[0]:
                 best=(cost,x,y)
+    if best is not None:
+        return best[1:]
+    # Some continuous banks are too narrow for the 73 px grid, or sit
+    # between two sample columns. Only a completely dry 53x53 core close
+    # to the player may guide a pull. An actual red reticle is still required.
+    # Stay below the avatar and outside the bottom toolbar.
+    for y in (548,576,600,530):
+        dry=np.max(water[y-26:y+27,390:890],axis=0)==0
+        edges=np.flatnonzero(np.diff(np.pad(dry.astype(np.int8),1)))
+        for left,right in edges.reshape(-1,2):
+            if right-left<53:continue
+            x=390+int(left+right-1)//2
+            if abs(x-640)>118 or math.hypot(x-ret.cx,y-ret.cy)<58:continue
+            if cv2.countNonZero(water[y-26:y+27,x-26:x+27]):continue
+            cost=math.hypot(x-ret.cx,y-ret.cy)+.60*math.hypot(x-640,y-548)
+            if best is None or cost<best[0]:
+                best=cost,x,y
     return best[1:] if best else None
 
 
@@ -1557,6 +1887,7 @@ def _cancel_pond_cast(exit_state, *, pond_segment=None, **kw):
     # Each burst is below the native per-chunk limit. Total input is bounded
     # by the standard seven-step pull. Don't stack new deltas on unobserved motion.
     budget=7
+    corrected=False
     stalled=0
     for cycle in range(5):
         if runtime.stopped:return stopped()
@@ -1568,8 +1899,21 @@ def _cancel_pond_cast(exit_state, *, pond_segment=None, **kw):
             # The mask did not predict a red ring. Re-evaluate once using the live image.
             next_seg=pond_segment(evidence.last_frame)
             pt=_dry_point(next_seg.water_mask,ret,kw['ocean_side']) if next_seg is not None else None
-            if pt is None:break
-            tx,ty=pt
+            if pt is None:
+                # The old grid excludes points <58 px away. A real move may
+                # have stopped just short of a narrow bank. Use at most one
+                # correction inside the original 7-chunk budget, after verifying
+                # both ends of the movement on this frame.
+                wm=next_seg.water_mask if next_seg is not None and next_seg.water_px>=10000 else None
+                x,y=int(ret.cx),int(ret.cy)
+                if (not cycle or corrected or stalled or ret.state!='miss' or wm is None
+                        or wm.shape!=(720,1280) or not (0<=x<1280 and 0<=y<720)
+                        or not wm[y,x] or not 12<=math.hypot(tx-x,ty-y)<28
+                        or cv2.countNonZero(wm[ty-26:ty+27,tx-26:tx+27])):
+                    break
+                corrected=True
+            else:
+                tx,ty=pt
             dx=(tx-ret.cx)*servo.gain_x
             dy=(ty-ret.cy)*servo.gain_y
         cap=min(2,budget)
@@ -1752,6 +2096,11 @@ def pond_aim_and_cast_reticle(
     cached_ocean: Frame | None = None
     missing_ret_streak = 0
     center_nudges_done = 0
+    # A short-lived review belongs to this rod only. Every hit and stop still
+    # takes the native path before any early cancellation can be considered.
+    review=ProbeReview() if (trace_approach and pond_segment is not None and
+        quality_policy!="gold_only" and isinstance(active_tracker,PondTracker)) else None
+    review_fish=getattr(getattr(fish_detector,"__self__",None),"rescue_shadow",None)
 
     def _detect_reticle(img: Frame, hint: tuple[int, int] | None = None) -> CastReticle | None:
         return detect_runtime_reticle(coastal, runtime, img, hint_xy=hint)
@@ -1804,6 +2153,8 @@ def pond_aim_and_cast_reticle(
                         hint=(round(checkpoint.x),round(checkpoint.y))
             ret = _detect_reticle(frame, hint)
             evidence.last_ret = ret
+            if review is not None and (ret is None or ret.state!="miss"):
+                review.reset()
             if abort_check is not None:
                 abort_reason = abort_check(frame, ret)
                 if abort_reason:
@@ -1896,7 +2247,10 @@ def pond_aim_and_cast_reticle(
                            and response.samples>=4 and servo.is_clamped(ret)
                            and not (cur_target is not None and cur_target.is_gold))
                 if now_t < response.deadline - (.105 if stalled else 0.):
-                    runtime.sleep(_CAST_DIRECT_SAMPLE_GAP_S)
+                    delay=_CAST_DIRECT_SAMPLE_GAP_S
+                    if pond_segment is not None and response.frame_updated:
+                        delay=max(.018,delay-max(0.,task_time.monotonic()-now_t))
+                    runtime.sleep(delay)
                     continue
                 detail = servo.response_detail(ret, response.samples)
                 if settling or retry_used or ret.state != "miss":
@@ -1947,7 +2301,10 @@ def pond_aim_and_cast_reticle(
                     previous_sample = ret
                     previous_pixels = pixels.copy()
                     near_or_moving = gap <= _CAST_DIRECT_NEAR_PX or moving
-                    runtime.sleep(_CAST_AIM_STEP_SETTLE_S if near_or_moving else _CAST_DIRECT_SAMPLE_GAP_S)
+                    dwell=_CAST_AIM_STEP_SETTLE_S if near_or_moving else _CAST_DIRECT_SAMPLE_GAP_S
+                    if pond_segment is not None and not duplicate and not cur_target.is_gold:
+                        dwell=max(.018,dwell-max(0.,task_time.monotonic()-now_t))
+                    runtime.sleep(dwell)
                     continue
                 if moving or duplicate:
                     servo.clear_history()
@@ -2106,6 +2463,34 @@ def pond_aim_and_cast_reticle(
                         loop_exit = _ExitNeedCancelPull(reason="timeout", abort_triggered=False, target=target)
                         break
                     retrying = True
+                if review is not None:
+                    if (isinstance(phase,_MicroProbing) and 1<=phase.step<=4
+                            and not retry_now and not rechecked and review_fish is not None
+                            and aim_deadline-task_time.monotonic()>.22):
+                        decision=review.observe(phase.step,ret,target,now_t,_fingerprint(frame))
+                        if decision=="observe":
+                            # No fourth input yet. Re-enter the ordinary perception loop,
+                            # including the real stop, lock and live-target checks.
+                            phase=replace(phase,step=phase.step-1)
+                            active_tracker.usage["probe_review"]+=1
+                            runtime.sleep(.052)
+                            continue
+                        if decision=="verify":
+                            proof=pond_segment(frame)
+                            if runtime.stopped:
+                                loop_exit=_ExitUserStopped(frame=frame)
+                                break
+                            lost=review.lost_target(frame,target,proof,review_fish)
+                            if runtime.stopped:
+                                loop_exit=_ExitUserStopped(frame=frame)
+                                break
+                            if lost:
+                                active_tracker.usage["probe_end"]+=1
+                                runtime.log("微扫复核：落点仍为虚线，原位置未检出鱼影，结束本次试探。",detail=True)
+                                loop_exit=_ExitNeedCancelPull(reason="on_target_miss",abort_triggered=False,target=target)
+                                break
+                    else:
+                        review.reset()
                 reason = "首段直达" if step_outcome.direct else "闭环纠偏"
                 if isinstance(phase, _MicroProbing):
                     reason = "微扫" if phase.step else "收心纠偏"
