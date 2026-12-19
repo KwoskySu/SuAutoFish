@@ -1,5 +1,9 @@
 # SuAutoFish 0.1.7 (Praxidike / Oizys)
 
+> [!WARNING]
+> **本项目已停止更新与维护。**
+> 作者不再进行后续版本适配、功能更新、Bug 修复，亦不再处理 Issue 与 Pull Request。现有源码及历史 Release 安装包按现状公开保留，仍可自由查看、下载或基于 AGPL-3.0 协议自行学习与二次开发。
+
 基于 [MaaPetit](https://github.com/architect9331/MaaPetit) 鱼塘钓鱼的独立开源二次修改版（Windows x64）。  
 **版本限制**：当前 `0.1.7` **仅支持官方 MaaPetit `0.2.6-beta.8`** 安装与还原（不提供全量客户端安装，非 `0.2.6-beta.8` 版本禁止安装）。
 
